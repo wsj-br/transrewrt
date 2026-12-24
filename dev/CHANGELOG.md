@@ -11,6 +11,11 @@ Use conventional types (Added, Changed, Fixed, etc.) and short descriptions.
 
 ## Unreleased
 
+- **Fixed**: Removed the unsupported workspace skill-directory override to avoid pnpm configuration warnings.
+- **Fixed**: Migrated deprecated pnpm audit and peer dependency settings.
+- **Fixed**: Removed stale build permissions, unused `uuid` and `yauzl` overrides, redundant dependency overrides, and an obsolete audit exception.
+- **Changed**: Suppressed pnpm update notices for the exact deprecated versions still required by Electron packaging.
+
 ## [1.7.2] - 2026-11-14
 
 - **Changed**: Escape in Translate, Rewrite, and Transform clears the boxes and moves the cursor to the input box.

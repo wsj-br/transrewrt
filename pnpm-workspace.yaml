@@ -4,25 +4,26 @@ allowBuilds:
   core-js-pure: true
   electron: true
   electron-winstaller: true
-  esbuild: true
-  protobufjs: true
   puppeteer: true
   sharp: true
 
 allowedDeprecatedVersions:
   prebuild-install: 7.1.3
+  # @electron/asar 3 uses glob 7's callback API; glob 7 depends on inflight.
+  glob: 7.2.3
+  inflight: 1.0.6
 
 minimumReleaseAgeExclude:
   - concurrently@10.0.0
   - lucide-react@1.17.0 || 1.21.0 || 1.41.0 || 1.70.0
-  - webpack-cli@7.0.3
+  - webpack-cli@7.0.3 || 7.3.4
   - electron@42.4.1 || 43.1.1 || 44.2.0 || 45.3.1
   - ai-i18n-tools@1.6.1 || 1.7.1 || 1.8.2 || 1.8.3 || 1.8.4 || 1.13.3 || 1.15.0
   - "@ai-sdk/openai-compatible@3.0.10 || 3.0.63 || 3.0.86 || 3.0.91"
   - "@ai-sdk/provider-utils@5.0.10 || 5.0.54 || 5.0.80"
   - "@ai-sdk/gateway@4.0.20 || 4.0.28 || 4.0.74 || 4.0.104 || 4.0.137 || 4.0.144"
-  - ai@7.0.28 || 7.0.37 || 7.0.92 || 7.0.128 || 7.0.164 || 7.0.171
-  - webpack@5.109.0
+  - ai@7.0.28 || 7.0.37 || 7.0.92 || 7.0.128 || 7.0.164 || 7.0.171 || 7.1.20
+  - webpack@5.109.0 || 5.114.3
   - shell-quote@1.8.5
   - "@eslint/plugin-kit@0.7.3"
   - eslint@10.10.0
@@ -88,68 +89,42 @@ minimumReleaseAgeExclude:
   - tailwindcss@4.3.5
   - glob@14.0.4 || 14.0.6
   - hyparquet@1.33.0
-
-# GHSA-64mm-vxmg-q3vj (http-proxy-middleware router host+path bypass) is fixed
-# upstream in 2.0.10, 3.0.6 and 4.1.0. webpack-dev-server@5 calls the v2
-# createProxyMiddleware(context, options) API, so we must stay on the patched v2
-# backport 2.0.10 (see overrides below). The npm advisory range pnpm audit reads
-# collapses to "<3.0.6", so it flags the genuinely-patched 2.0.10 as vulnerable;
-# ignore that single advisory so audit stays green and `audit --fix override`
-# does not re-bump us to the API-incompatible v3 line.
-auditConfig:
-  ignoreGhsas:
-    - GHSA-64mm-vxmg-q3vj
+  - diff@10.0.1
 
 overrides:
   tmp: ^0.2.6
-  next: '>=16.2.6'
-  yauzl: '>=3.2.1'
   rimraf: ^5.0.0
   # Do not add a bare `glob` pin. @electron/asar@3 declares glob ^7 (callback API).
   # A bare pin onto 13/14 both reintroduces GHSA-3g3m-2fjr-6pw4 and breaks
   # asar's util.promisify(glob). Vulnerable 9–14.0.1 ranges are covered below.
   global-agent: ^4.1.2
   qs: '>=6.14.2'
-  minimatch: '>=10.2.1'
+  minimatch: ^11.0.10
   lodash: '>=4.18.0'
   # plist@3.1.0 (electron-builder macOS Info.plist) calls parseFromString without a mimeType.
   # @xmldom/xmldom 0.9 requires one and breaks `electron-builder --mac`. Stay on patched 0.8.x.
   '@xmldom/xmldom': '>=0.8.13 <0.9.0'
-  uuid: '>=14.0.0'
   postcss: '>=8.5.10'
   js-yaml: ^4.2.0
-  http-proxy-middleware@>=0.16.0 <2.0.10: ^2.0.10
   shell-quote@>=1.8.4 <1.11.0: ^1.11.0
-  brace-expansion@>=4.0.0 <5.0.12: ^5.0.12
-  compression@<1.8.2: ^1.8.2
-  fast-uri@>=3.0.0 <3.1.8: ^3.1.8
   http-cache-semantics@<=4.2.0: ^4.3.0
-  proxy-addr@>=1.1.0 <2.0.8: ^2.0.8
-  serialize-javascript@>=7.1.1 <7.1.2: ^7.1.2
   source-map-js@>=1.0.0 <1.2.2: ^1.2.2
-  undici@<6.28.1: ^6.28.1
-  undici@>=7.0.0 <7.29.1: ^7.29.1
   body-parser@>=2.0.0 <2.4.0: ^2.4.0
-  fast-uri@>=3.0.0 <3.1.9: ^3.1.9
-  follow-redirects@>=1.16.0 <=1.16.1: ^1.16.2
+  undici@<6.29.1: ^6.29.1
+  undici@>=7.0.0 <7.30.1: ^7.30.1
   glob@>=9.0.0 <=14.0.1: ^14.0.2
   joi@>=18.0.0 <18.3.1: ^18.3.1
-  minimatch@>=7.0.0 <11.0.1: ^11.0.1
-  qs@>=6.7.0 <=6.16.0: ^6.16.1
-  serialize-javascript@<7.1.3: ^7.1.3
-  undici@>=4.0.0 <6.29.1: ^6.29.1
-  undici@>=7.0.0 <7.30.1: ^7.30.1
   zod@<4.6.6: ^4.6.6
-
-peerDependencyRules:
-  allowedVersions:
-    webpack-dev-server: "6"
-    eslint: "10"
+  'eslint-plugin-react>eslint:peer': '^3 || ^4 || ^5 || ^6 || ^7 || ^8 || ^9.7 || ^10'
+  axios@>=1.0.0 <1.22.0: ^1.22.0
+  cross-spawn@>=7.0.0 <7.1.1: ^7.1.1
+  css-what@>=2.0.0 <8.1.0: ^8.1.0
+  domutils@>=1.0.0 <=4.0.2: ^4.1.0
+  semver@>=7.0.0 <7.8.6: ^7.8.6
+  tar@<8.0.2: ^8.0.2
 
 permissions:
+  ai:
+    skills: true
   ai-i18n-tools:
     skills: [ai-i18n-js, ai-i18n-readme, ai-i18n-starlight]
-
-skills:
-  dirs:
-    - .agents/skills
