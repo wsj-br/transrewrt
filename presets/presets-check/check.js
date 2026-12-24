@@ -45,6 +45,7 @@ const {
   suggestPresetModels,
   rankEngineModels,
   normalizeSuggestion,
+  roundMoney,
 } = presetsSharedRequire("suggestModels.js");
 const {
   runCandidateTimingBenchmark,
@@ -196,9 +197,68 @@ function printExplain(row) {
   }
 }
 
+function fmtScore(value) {
+  return Number(value).toFixed(2);
+}
+
+function fmtPrice(value) {
+  return `$${Number(value).toFixed(3)}/1M`;
+}
+
+/**
+ * Source plus old and new score or price, so a downgrade cannot read as an upgrade.
+ * Shows only the new value when the old one is unknown (for example a fuzzy match).
+ */
+function describeChange(row) {
+  const bits = [row.source || "replacement"];
+  if (row.oldScore != null && row.score != null) {
+    bits.push(`score ${fmtScore(row.oldScore)} -> ${fmtScore(row.score)}`);
+  } else if (row.score != null) {
+    bits.push(`score ${fmtScore(row.score)}`);
+  }
+  if (row.oldPrice != null && row.newPrice != null) {
+    bits.push(`price ${fmtPrice(row.oldPrice)} -> ${fmtPrice(row.newPrice)}`);
+  } else if (row.newPrice != null) {
+    bits.push(`price ${fmtPrice(row.newPrice)}`);
+  }
+  return bits.join(", ");
+}
+
 function formatChangeLine(row) {
-  const score = row.score == null ? "?" : Number(row.score).toFixed(2);
-  return `${row.presetId}/${row.engine}: ${row.oldId} -> ${row.newId} (${row.source || "replacement"}, score ${score})`;
+  return `${row.presetId}/${row.engine}: ${row.oldId} -> ${row.newId} (${describeChange(row)})`;
+}
+
+/** Top ranked, non-alias models, the same pool the policy picks from. */
+function traceTop(ranked) {
+  return ranked
+    .filter((row) => row && row.aliasOf == null)
+    .slice(0, 3)
+    .map((row) => ({
+      id: row.id,
+      index: row.index,
+      price: roundMoney(row.blendedPerMTokens),
+    }));
+}
+
+/** One slot of the decision trace: what was current, what the policy decided, and why. */
+function traceSlot(state, decision) {
+  if (!state.ref || !decision) return null;
+  return {
+    current: state.canonical || null,
+    index: decision.oldScore ?? null,
+    price: decision.oldPrice ?? null,
+    status: decision.status,
+    to: decision.newId || null,
+    source: decision.source || null,
+    reason: decision.reason || null,
+  };
+}
+
+/** Price of the candidate the decision picked, from its ranked metrics. */
+function chosenPrice(decision) {
+  const chosen = (decision.candidates || []).find((c) => c && c.id === decision.newId);
+  const price = chosen?.metrics?.blended_price_per_1m;
+  return price == null ? null : price;
 }
 
 function buildSummary(results, extras) {
@@ -531,6 +591,9 @@ async function main() {
         source: decision.source || null,
         score: decision.score,
         bestScore: decision.bestScore,
+        oldScore: decision.oldScore ?? null,
+        oldPrice: decision.oldPrice ?? null,
+        newPrice: decision.newId ? chosenPrice(decision) : null,
         verified: Boolean(decision.verified),
         verifyFailed: Boolean(decision.verifyFailed),
         candidates: decision.candidates || [],
@@ -538,10 +601,7 @@ async function main() {
       results.push(row);
       if (args.explain) printExplain(row);
       if (row.status === "replacement") {
-        const score = row.score == null ? "?" : Number(row.score).toFixed(2);
-        console.log(
-          `[presets-check] REPLACE ${engine}: ${row.oldId} -> ${row.newId} (${row.source}, score ${score})`,
-        );
+        console.log(`[presets-check] REPLACE ${engine}: ${row.oldId} -> ${row.newId} (${describeChange(row)})`);
       } else if (row.status === "unresolved") {
         console.warn(`[presets-check] UNRESOLVED ${engine}: ${row.oldId}`);
       }
@@ -549,6 +609,18 @@ async function main() {
 
     pushDecision(primaryRef, primaryState, verifiedPrimary);
     pushDecision(fallbackRef, fallbackState, verifiedFallback);
+
+    if (usePolicy) {
+      appendLog(config.logPath, {
+        event: "decision_trace",
+        presetId: sample.presetId,
+        engine,
+        profile: rankedSuggestion.suggestion?.profile ?? null,
+        top: traceTop(enginePick.ranked || []),
+        primary: traceSlot(primaryState, verifiedPrimary),
+        fallback: traceSlot(fallbackState, verifiedFallback),
+      });
+    }
   }
 
   const countsTowardBreaker = (row) => row.source === "fuzzy" || row.source === "successor";
@@ -628,6 +700,9 @@ async function main() {
       newId: row.newId,
       source: row.source,
       score: row.score,
+      oldScore: row.oldScore,
+      oldPrice: row.oldPrice,
+      newPrice: row.newPrice,
       bestScore: row.bestScore,
       verifyFailed: row.verifyFailed || false,
       pushed: pushResult?.pushed ?? false,

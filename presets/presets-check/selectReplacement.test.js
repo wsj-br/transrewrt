@@ -292,6 +292,118 @@ describe("selectPolicyPair", () => {
     assert.equal(pair.primary.newId, "openai/blank");
     assert.equal(pair.primary.source, "unavailable");
   });
+
+  it("keeps a price-profile id across a two-day flip when the cheapest moves by a tiny margin", () => {
+    const suggestion = { profile: "price", maxPrice: 8, minDelta: 1 };
+    // Day 2: openai/b drops to 0.99, just under openai/a at 1.0. Without stickiness this swaps.
+    const pair = selectPolicyPair({
+      primaryId: "openai/a",
+      primaryUnavailable: false,
+      suggestion,
+      ranked: [scored("openai/b", 75, 0.99), scored("openai/a", 70, 1.0)],
+      selected: [scored("openai/b", 75, 0.99), scored("openai/a", 70, 1.0)],
+    });
+    assert.equal(pair.primary.status, "ok");
+    assert.equal(pair.primary.newId, null);
+    assert.equal(pair.primary.reason, "price_within_tolerance");
+  });
+
+  it("replaces a price-profile id that is well above the cheapest and labels the price drop", () => {
+    const pair = selectPolicyPair({
+      primaryId: "openai/a",
+      primaryUnavailable: false,
+      suggestion: { profile: "price", maxPrice: 8, minDelta: 1 },
+      ranked: [scored("openai/b", 75, 0.5), scored("openai/a", 70, 1.0)],
+      selected: [scored("openai/b", 75, 0.5), scored("openai/a", 70, 1.0)],
+    });
+    assert.equal(pair.primary.status, "replacement");
+    assert.equal(pair.primary.newId, "openai/b");
+    assert.equal(pair.primary.source, "upgrade");
+    assert.equal(pair.primary.oldScore, 70);
+    assert.equal(pair.primary.oldPrice, 1);
+  });
+
+  it("keeps a quality-profile id within min_delta and replaces it when the gap is at least min_delta", () => {
+    const suggestion = { profile: "quality", maxPrice: 8, minDelta: 1 };
+    const top = scored("openai/top", 90, 2);
+
+    const within = selectPolicyPair({
+      primaryId: "openai/cur",
+      suggestion,
+      ranked: [top, scored("openai/cur", 89.5, 2)],
+      selected: [top],
+    });
+    assert.equal(within.primary.status, "ok");
+    assert.equal(within.primary.reason, "quality_within_min_delta");
+
+    const boundary = selectPolicyPair({
+      primaryId: "openai/cur",
+      suggestion,
+      ranked: [top, scored("openai/cur", 89, 2)],
+      selected: [top],
+    });
+    assert.equal(boundary.primary.newId, "openai/top");
+    assert.equal(boundary.primary.source, "upgrade");
+
+    const far = selectPolicyPair({
+      primaryId: "openai/cur",
+      suggestion,
+      ranked: [top, scored("openai/cur", 80, 2)],
+      selected: [top],
+    });
+    assert.equal(far.primary.newId, "openai/top");
+  });
+
+  it("replaces an over-cap id even when it ranks close to the top", () => {
+    const pair = selectPolicyPair({
+      primaryId: "openai/dear",
+      primaryUnavailable: false,
+      suggestion: { profile: "quality", maxPrice: 8, minDelta: 1 },
+      ranked: [scored("openai/top", 90, 2), scored("openai/dear", 89.8, 20)],
+      selected: [scored("openai/top", 90, 2)],
+    });
+    assert.equal(pair.primary.newId, "openai/top");
+    assert.equal(pair.primary.source, "over_cap");
+  });
+
+  it("replaces an unavailable id even when it is still in the ranking", () => {
+    const pair = selectPolicyPair({
+      primaryId: "openai/gone",
+      primaryUnavailable: true,
+      suggestion: { profile: "price", maxPrice: 8, minDelta: 1 },
+      ranked: [scored("openai/top", 70, 1), scored("openai/gone", 80, 1)],
+      selected: [scored("openai/top", 70, 1)],
+    });
+    assert.equal(pair.primary.newId, "openai/top");
+    assert.equal(pair.primary.source, "unavailable");
+  });
+
+  it("never keeps a below-floor id, even when its price is the cheapest", () => {
+    const low = { ...scored("openai/low", 85, 1), belowFloor: true };
+    const pair = selectPolicyPair({
+      primaryId: "openai/low",
+      primaryUnavailable: false,
+      suggestion: { profile: "price", maxPrice: 8, minDelta: 1 },
+      ranked: [scored("openai/ok", 70, 1.2), low],
+      selected: [scored("openai/ok", 70, 1.2)],
+    });
+    assert.equal(pair.primary.newId, "openai/ok");
+    // Index and price both move the wrong way for this pick, so the label must not say upgrade.
+    assert.equal(pair.primary.source, "rebalance");
+  });
+
+  it("keeps an available current id that is missing from the ranking", () => {
+    const pair = selectPolicyPair({
+      primaryId: "openai/free-route:free",
+      primaryUnavailable: false,
+      suggestion: { profile: "price", maxPrice: 8, minDelta: 1 },
+      ranked: [scored("openai/a", 70, 1)],
+      selected: [scored("openai/a", 70, 1)],
+    });
+    assert.equal(pair.primary.status, "ok");
+    assert.equal(pair.primary.newId, null);
+    assert.equal(pair.primary.reason, "unranked_available");
+  });
 });
 
 describe("circuit breaker", () => {

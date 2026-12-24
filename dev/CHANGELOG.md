@@ -11,6 +11,7 @@ Use conventional types (Added, Changed, Fixed, etc.) and short descriptions.
 
 ## Unreleased
 
+- **Fixed**: presets-check keeps a still-available preset model while it stays close to the top pick, so near-equal models no longer swap day to day; logs show old and new score or price and a per-run decision trace.
 - **Fixed**: Removed the unsupported workspace skill-directory override to avoid pnpm configuration warnings.
 - **Fixed**: Migrated deprecated pnpm audit and peer dependency settings.
 - **Fixed**: Removed stale build permissions, unused `uuid` and `yauzl` overrides, redundant dependency overrides, and an obsolete audit exception.

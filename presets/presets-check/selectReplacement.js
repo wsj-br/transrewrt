@@ -294,8 +294,66 @@ function rowCandidate(row, source) {
   };
 }
 
+/** Price profiles keep a still-available id while its blended price is within this share of the cheapest eligible model. */
+const PRICE_STICKY_TOLERANCE = 0.25;
+
+/** Cheapest blended $/1M among ranked, non-alias, above-floor models inside the cap. */
+function cheapestEligiblePrice(ranked, maxPrice) {
+  const cap = maxPrice == null ? null : roundMoney(maxPrice);
+  let cheapest = null;
+  for (const row of ranked) {
+    if (!row || row.belowFloor || row.aliasOf) continue;
+    const price = roundMoney(row.blendedPerMTokens);
+    if (price == null) continue;
+    if (cap != null && price > cap) continue;
+    if (cheapest == null || price < cheapest) cheapest = price;
+  }
+  return cheapest;
+}
+
+/**
+ * True only when `next` is a real improvement under the preset's profile:
+ * a higher index for quality, a lower blended price for price.
+ * @param {"quality"|"price"} profile
+ * @param {object|null} current
+ * @param {object|null} next
+ */
+function improvesOver(profile, current, next) {
+  if (!current || !next) return false;
+  if (profile === "price") {
+    const was = roundMoney(current.blendedPerMTokens);
+    const now = roundMoney(next.blendedPerMTokens);
+    return was != null && now != null && now < was;
+  }
+  return Number.isFinite(current.index) && Number.isFinite(next.index) && next.index > current.index;
+}
+
+/**
+ * Reason an available, in-cap current id should stay instead of being swapped for the top pick,
+ * or null when it should be replaced. A below-floor id is never kept.
+ * Quality keeps it while its index gap to the top pick is under min_delta.
+ * Price keeps it while its blended price is within PRICE_STICKY_TOLERANCE of the cheapest eligible model.
+ * @param {"quality"|"price"} profile
+ * @param {number} minDelta
+ * @param {object} current
+ * @param {object|null} desired
+ * @param {number|null} cheapest
+ * @param {number|null} currentPrice
+ */
+function stickyReason(profile, minDelta, current, desired, cheapest, currentPrice) {
+  if (!current || current.belowFloor) return null;
+  if (profile === "price") {
+    if (currentPrice == null || cheapest == null) return null;
+    return currentPrice <= cheapest * (1 + PRICE_STICKY_TOLERANCE) ? "price_within_tolerance" : null;
+  }
+  if (!desired || !Number.isFinite(desired.index) || !Number.isFinite(current.index)) return null;
+  const gap = Math.round((desired.index - current.index) * 10) / 10;
+  return gap < minDelta ? "quality_within_min_delta" : null;
+}
+
 /**
  * Realign a preset's primary and fallback to the deterministic #1 / #2.
+ * A still-available, in-cap id is kept while it stays close to the top pick (see stickyReason).
  * Does not delete a slot when nothing qualifies.
  * @param {object} opts
  */
@@ -318,32 +376,38 @@ function selectPolicyPair(opts) {
     return price != null && price > roundMoney(maxPrice);
   }
 
+  const profile = opts.suggestion?.profile === "price" ? "price" : "quality";
+  const rawMinDelta = opts.suggestion ? opts.suggestion.minDelta : undefined;
+  const minDelta = typeof rawMinDelta === "number" && Number.isFinite(rawMinDelta) ? rawMinDelta : 1;
+  const cheapest = cheapestEligiblePrice(ranked, maxPrice);
+
   function decide(currentId, unavailable, exclude) {
     if (!currentId) return null;
     const current = byId.get(currentId) || null;
     const desired = selected.find((row) => row && row.id && !exclude.has(row.id)) || null;
+    const oldScore = current?.index ?? null;
+    const oldPrice = priceOf(currentId);
+    const kept = (reason) => ({
+      status: "ok",
+      oldId: currentId,
+      newId: null,
+      source: null,
+      score: oldScore,
+      oldScore,
+      oldPrice,
+      reason,
+      candidates: [],
+    });
+
     let kind;
     if (unavailable) kind = "unavailable";
-    else if (desired && desired.id === currentId) {
-      return {
-        status: "ok",
-        oldId: currentId,
-        newId: null,
-        source: null,
-        score: current?.index ?? null,
-        candidates: [],
-      };
-    } else if (overCap(currentId)) kind = "over_cap";
-    else if (!desired) {
-      return {
-        status: "ok",
-        oldId: currentId,
-        newId: null,
-        source: null,
-        score: current?.index ?? null,
-        candidates: [],
-      };
-    } else {
+    else if (desired && desired.id === currentId) return kept("already_first");
+    else if (!current) return kept("unranked_available");
+    else if (overCap(currentId)) kind = "over_cap";
+    else if (!desired) return kept("no_alternative");
+    else {
+      const reason = stickyReason(profile, minDelta, current, desired, cheapest, oldPrice);
+      if (reason) return kept(reason);
       kind = "upgrade";
     }
 
@@ -351,28 +415,20 @@ function selectPolicyPair(opts) {
     for (const row of selected) {
       if (!row || !row.id || row.id === currentId || exclude.has(row.id)) continue;
       if (!allowsScoreReplacement(current, row, kind)) continue;
-      candidates.push(rowCandidate(row, kind));
+      const source = kind === "upgrade" ? (improvesOver(profile, current, row) ? "upgrade" : "rebalance") : kind;
+      candidates.push(rowCandidate(row, source));
     }
-    if (kind === "upgrade" && !unavailable && !overCap(currentId)) {
-      candidates.push({ id: currentId, source: "keep", score: current?.index ?? null, metrics: null });
-    }
-    if (!candidates.length || candidates[0].source === "keep") {
-      if (kind === "upgrade" || candidates[0]?.source === "keep") {
-        return {
-          status: "ok",
-          oldId: currentId,
-          newId: null,
-          source: null,
-          score: current?.index ?? null,
-          candidates: [],
-        };
-      }
+    if (!candidates.length) {
+      if (kind === "upgrade") return kept("no_scored_candidate");
       return {
         status: "unresolved",
         oldId: currentId,
         newId: null,
         source: null,
         score: null,
+        oldScore,
+        oldPrice,
+        reason: kind,
         candidates,
       };
     }
@@ -381,8 +437,11 @@ function selectPolicyPair(opts) {
       status: "replacement",
       oldId: currentId,
       newId: top.id,
-      source: kind,
+      source: top.source,
       score: top.score,
+      oldScore,
+      oldPrice,
+      reason: null,
       candidates,
     };
   }
