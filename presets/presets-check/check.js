@@ -46,6 +46,7 @@ const {
   rankEngineModels,
   normalizeSuggestion,
   roundMoney,
+  rankingDropReason,
 } = presetsSharedRequire("suggestModels.js");
 const {
   runCandidateTimingBenchmark,
@@ -228,6 +229,27 @@ function formatChangeLine(row) {
   return `${row.presetId}/${row.engine}: ${row.oldId} -> ${row.newId} (${describeChange(row)})`;
 }
 
+/**
+ * Per-source freshness and entry counts for the benchmark cache, so the TTL question can be
+ * answered from the run log. Counts are languagebench models, Arena rows, and models.dev prices.
+ * @param {object} cache result of loadPresetBenchmarks
+ */
+function benchmarkCacheSummary(cache) {
+  const counted = {
+    languagebench: cache?.languagebench?.models,
+    arena: cache?.arena?.models,
+    modelsDev: cache?.modelsDev?.pricing,
+  };
+  const out = {};
+  for (const name of Object.keys(counted)) {
+    const meta = cache?.sources?.[name] || {};
+    const data = counted[name];
+    const count = Array.isArray(data) ? data.length : data ? Object.keys(data).length : 0;
+    out[name] = { fetchedAt: meta.fetchedAt ?? null, error: meta.error ?? null, count };
+  }
+  return out;
+}
+
 /** Top ranked, non-alias models, the same pool the policy picks from. */
 function traceTop(ranked) {
   return ranked
@@ -240,11 +262,35 @@ function traceTop(ranked) {
     }));
 }
 
+/**
+ * Where the current id stands before the policy runs: available in the catalog, present in the
+ * ranking, and if absent from the ranking, which filter dropped it.
+ * @param {{ ref: object|null, canonical: string, unavailable: boolean }} state
+ * @param {object[]} ranked
+ * @param {object[]} catalog raw catalog for this engine
+ * @param {object} suggestion normalizeSuggestion result
+ */
+function slotPresence(state, ranked, catalog, suggestion) {
+  if (!state.ref) return null;
+  const inRanking = ranked.some((row) => row && row.id === state.canonical);
+  const entry = catalog.find((row) => row && row.id === state.canonical) || null;
+  return {
+    currentAvailable: !state.unavailable,
+    inRanking,
+    dropReason: inRanking
+      ? null
+      : rankingDropReason({ entry, inCatalog: !state.unavailable, suggestion }),
+  };
+}
+
 /** One slot of the decision trace: what was current, what the policy decided, and why. */
-function traceSlot(state, decision) {
+function traceSlot(state, decision, presence) {
   if (!state.ref || !decision) return null;
   return {
     current: state.canonical || null,
+    currentAvailable: presence?.currentAvailable ?? null,
+    inRanking: presence?.inRanking ?? null,
+    dropReason: presence?.dropReason ?? null,
     index: decision.oldScore ?? null,
     price: decision.oldPrice ?? null,
     status: decision.status,
@@ -435,8 +481,10 @@ async function main() {
       console.log("[presets-check] Loading benchmark cache (languagebench + Arena Score + models.dev)…");
       benchmarks = await loadPresetBenchmarks(benchmarkCachePath, {});
       console.log(`[presets-check] Benchmark cache ready (${benchmarkCachePath})`);
+      appendLog(config.logPath, { event: "benchmark_cache", ok: true, sources: benchmarkCacheSummary(benchmarks) });
     } catch (e) {
       console.warn(`[presets-check] Benchmark cache unavailable: ${e.message}. Upgrades skipped.`);
+      appendLog(config.logPath, { event: "benchmark_cache", ok: false, error: e.message });
     }
   }
 
@@ -611,14 +659,25 @@ async function main() {
     pushDecision(fallbackRef, fallbackState, verifiedFallback);
 
     if (usePolicy) {
+      const rankedRows = enginePick.ranked || [];
+      const rawCatalog = catalogsByEngine[engine] || [];
+      const suggestion = rankedSuggestion.suggestion;
       appendLog(config.logPath, {
         event: "decision_trace",
         presetId: sample.presetId,
         engine,
-        profile: rankedSuggestion.suggestion?.profile ?? null,
-        top: traceTop(enginePick.ranked || []),
-        primary: traceSlot(primaryState, verifiedPrimary),
-        fallback: traceSlot(fallbackState, verifiedFallback),
+        profile: suggestion?.profile ?? null,
+        top: traceTop(rankedRows),
+        primary: traceSlot(
+          primaryState,
+          verifiedPrimary,
+          slotPresence(primaryState, rankedRows, rawCatalog, suggestion),
+        ),
+        fallback: traceSlot(
+          fallbackState,
+          verifiedFallback,
+          slotPresence(fallbackState, rankedRows, rawCatalog, suggestion),
+        ),
       });
     }
   }

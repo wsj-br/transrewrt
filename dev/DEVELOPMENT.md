@@ -447,7 +447,7 @@ Before doctor upgrades, the dependency script checks whether the latest React ES
 | **Electron installer**              | `pnpm package`                        | `release/` (e.g. NSIS `.exe` on Windows; targets depend on platform)                                               |
 | **Electron (Linux arm64 AppImage)** | `pnpm package-arm64`                  | `release/` - Linux **arm64** AppImage only (`build/electron-builder.linux-arm64.cjs`)                              |
 | **Electron (macOS DMG)**            | `pnpm package-mac`                    | `release/` - unsigned `.dmg` for the host arch (`Transrewrt-<version>-<arch>.dmg`)                                 |
-| **Docker image**                    | `docker build -t transrewrt-web .`    | Multi-stage build (Node 24 Alpine); run with `docker run -p 5000:5000 -v transrewrt-data:/app/data transrewrt-web` |
+| **Docker image**                    | `docker build -t transrewrt-web .`    | Multi-stage build (Node 24 Alpine); run with `docker run -p 127.0.0.1:5000:5000 -v transrewrt-data:/app/data transrewrt-web` |
 | **Presets-check image**             | `pnpm docker:presets-check`           | `Dockerfile.presets-check`; run with [docker-compose.presets-check.yml](../docker-compose.presets-check.yml) |
 
 
@@ -683,7 +683,7 @@ That GitHub release triggers `[.github/workflows/release.yml](../.github/workflo
 | Phase               | Command                                                                            | Notes                                                           |
 |---------------------|------------------------------------------------------------------------------------|-----------------------------------------------------------------|
 | **Build image**     | `docker build -t transrewrt-web .`                                                 | Multi-stage build                                               |
-| **Run**             | `docker run -p 5000:5000 -v transrewrt-data:/app/data -e PORT=5000 transrewrt-web` | Data dir: `config.json` + `transrewrt.db` (see SYSTEM-OVERVIEW) |
+| **Run**             | `docker run -p 127.0.0.1:5000:5000 -v transrewrt-data:/app/data -e PORT=5000 transrewrt-web` | Data dir: `config.json` + `transrewrt.db` (see SYSTEM-OVERVIEW). HTTP is published on loopback only. |
 | **Run (compose)**   | `docker compose up --build -d` or `pnpm docker:up`                                 | Uses docker-compose.yml                                         |
 | **Stop (compose)**  | `docker compose down` or `pnpm docker:down`                                        | Stop services                                                   |
 | **Logs (compose)**  | `docker logs transrewrt` or `pnpm docker:logs`                                     | Container `transrewrt`                                          |

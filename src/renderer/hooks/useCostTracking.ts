@@ -1,7 +1,8 @@
-import configManager from "../utils/config/configManager";
+import { getCostApi } from "../utils/misc/costUtils";
 
 /**
- * Cost tracking: persist total cost, write last result (Electron), and log API calls.
+ * Cost tracking. Calls are recorded by the server, which is the only writer of cost totals.
+ * The client reads the lifetime total back from the server and never adds to it locally.
  */
 export function useCostTracking() {
   const writeLastApiResult = (payload) => {
@@ -13,20 +14,27 @@ export function useCostTracking() {
     return Promise.resolve();
   };
 
-  const logApiCall = (type, result, _extra = {}) => {
-    // API call logging is now done on the server side
-  };
-
-  const applyCostToResult = async (setSetting, result) => {
-    if (result.usage) {
-      const calculatedCost = Number(result.usage.cost) || 0;
-      const currentTotal = Number(configManager.get("total_cost") ?? 0);
-      const newTotalCost = currentTotal + calculatedCost;
-      result.calculated_cost = calculatedCost;
-      result.total_cost = newTotalCost;
-      await setSetting("total_cost", newTotalCost);
+  /** Lifetime total from the server's recorded calls, or null when it cannot be read. */
+  const fetchServerTotalCost = async (): Promise<number | null> => {
+    const api = getCostApi();
+    if (typeof api.getTotalCostFromDatabase !== "function") return null;
+    try {
+      const data = await api.getTotalCostFromDatabase();
+      return typeof data?.total_cost === "number" ? data.total_cost : null;
+    } catch (err) {
+      console.warn("[CostTracking] could not read total cost from server:", err);
+      return null;
     }
   };
 
-  return { writeLastApiResult, logApiCall, applyCostToResult };
+  const applyCostToResult = async (setSetting, result) => {
+    if (!result.usage) return;
+    result.calculated_cost = Number(result.usage.cost) || 0;
+    const serverTotal = await fetchServerTotalCost();
+    if (serverTotal == null) return;
+    result.total_cost = serverTotal;
+    await setSetting("total_cost", serverTotal);
+  };
+
+  return { writeLastApiResult, applyCostToResult };
 }

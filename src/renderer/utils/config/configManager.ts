@@ -1,4 +1,10 @@
 import webAPI from "../api/webApiClient";
+import {
+  configuredFlagForSecret,
+  hasSecretSettingValue,
+  isSecretSettingKey,
+  withoutSecretSettings,
+} from "./secretSettings";
 
 // Configuration manager to handle application settings
 // Supports both Electron (file API) and Web/Docker (server API)
@@ -52,7 +58,8 @@ class ConfigManager {
         return success;
       }
       if (this._isWeb) {
-        const success = await webAPI.writeConfig(this.config);
+        // Secret values are written only through setSecret/clearSecret, never in a settings snapshot.
+        const success = await webAPI.writeConfig(withoutSecretSettings(this.config));
         if (!success) {
           console.error("[ConfigManager] Failed to save config to server");
         } else {
@@ -97,12 +104,36 @@ class ConfigManager {
    * @returns {Promise<boolean>} True if save succeeded
    */
   set(key, value) {
+    if (isSecretSettingKey(key)) {
+      return this.setSecret(key, value);
+    }
     if (this._isElectron && window.electronAPI && window.electronAPI.setConfig) {
       this.config[key] = value;
       return window.electronAPI.setConfig(key, value);
     }
     this.config[key] = value;
     return this.saveConfig();
+  }
+
+  /**
+   * Write one provider secret. Only the `<key>_configured` flag stays in renderer state.
+   * A blank value clears the secret. Web sends it to the explicit secret endpoints. Electron sends it to main.
+   * @returns {Promise<boolean>} True if the secret was saved or cleared
+   */
+  async setSecret(key, value) {
+    const trimmed = hasSecretSettingValue(value) ? String(value).trim() : "";
+    const flagKey = configuredFlagForSecret(key);
+    delete this.config[key];
+    let success = false;
+    if (this._isElectron && window.electronAPI && window.electronAPI.setConfig) {
+      success = !!(await window.electronAPI.setConfig(key, trimmed));
+    } else if (this._isWeb) {
+      success = trimmed
+        ? await webAPI.setSecret(key, trimmed)
+        : await webAPI.clearSecret(key);
+    }
+    if (success) this.config[flagKey] = trimmed !== "";
+    return success;
   }
 
   /**

@@ -1,121 +1,82 @@
 /**
- * Encryption helpers for API key and key seed in Electron main process.
- * Uses AES-256-CBC with a key stored in transrewrt.key.
+ * Electron main-process secret encryption for provider API keys.
+ * Key material lives in transrewrt.key (userData). The format and failure rules are in ./secretCipher.js.
+ *
+ * Failure policy: encryptApiKey() and decryptApiKey() throw. Callers must abort the write (encrypt) or keep the
+ * stored ciphertext (decrypt); neither may persist plaintext or an empty value in place of a secret.
  */
 
-const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 const { getKeyFilePath } = require("./configPath");
+const { writeFileAtomicSync } = require("../shared/atomicWrite.js");
+const cipher = require("./secretCipher");
 
-const ENC_PREFIX = "enc:";
-const KEY_BYTES = 32;
-const IV_BYTES = 16;
+const KEY_FILE_BYTES = 32;
 
-function getOrCreateEncryptionKey() {
+let cachedKey = null;
+
+/** Forget the cached key. Call after the key file is replaced (for example, by a backup restore). */
+function clearEncryptionKeyCache() {
+  cachedKey = null;
+}
+
+/**
+ * @param {{ create: boolean }} options - create=true may generate a new key file; decrypt paths must pass false so a
+ *   missing key is reported instead of silently orphaning existing ciphertext.
+ * @returns {string} key file text (trimmed)
+ */
+function readKeyFileText({ create }) {
   const keyPath = getKeyFilePath();
-  const dir = path.dirname(keyPath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  if (cachedKey && cachedKey.path === keyPath) return cachedKey.text;
+  let text;
   if (fs.existsSync(keyPath)) {
-    const raw = fs.readFileSync(keyPath, "utf8").trim();
-    if (/^[0-9a-fA-F]{64}$/.test(raw)) return Buffer.from(raw, "hex");
-    if (raw.length >= 32) return Buffer.from(raw.slice(0, KEY_BYTES), "utf8");
-    return Buffer.from(raw, "hex");
+    text = fs.readFileSync(keyPath, "utf8").trim();
+    if (!text) throw new Error("Encryption key file is empty");
+  } else {
+    if (!create) throw new Error("Encryption key file is missing");
+    text = crypto.randomBytes(KEY_FILE_BYTES).toString("hex");
+    writeFileAtomicSync(keyPath, text, { mode: 0o600 });
   }
-  const key = crypto.randomBytes(KEY_BYTES);
-  fs.writeFileSync(keyPath, key.toString("hex"), "utf8");
-  return key;
+  cachedKey = { path: keyPath, text };
+  return text;
 }
 
 function isEncryptedApiKey(value) {
-  return typeof value === "string" && value.startsWith(ENC_PREFIX);
+  return cipher.isEncryptedSecret(value);
 }
 
-function isEncryptedKeySeed(value) {
-  return typeof value === "string" && value.startsWith(ENC_PREFIX);
+/** True for values written by the legacy AES-CBC format, which are re-encrypted on the next save. */
+function isLegacyApiKeyFormat(value) {
+  return cipher.isEncryptedSecret(value) && !value.startsWith(cipher.V2_PREFIX);
 }
 
-function decryptApiKey(encryptedValue) {
-  try {
-    const b64 = encryptedValue.slice(ENC_PREFIX.length);
-    const buf = Buffer.from(b64, "base64");
-    if (buf.length < IV_BYTES) return "";
-    const iv = buf.subarray(0, IV_BYTES);
-    const ciphertext = buf.subarray(IV_BYTES);
-    const key = getOrCreateEncryptionKey();
-    const decipher = crypto.createDecipheriv("aes-256-cbc", key, iv);
-    return Buffer.concat([
-      decipher.update(ciphertext),
-      decipher.final(),
-    ]).toString("utf8");
-  } catch (err) {
-    console.error("Failed to decrypt api_key:", err.message);
-    return "";
-  }
-}
-
+/**
+ * Encrypt a plaintext API key for storage.
+ * @param {string} plainValue
+ * @returns {string} encrypted value, or "" for an empty input
+ * @throws {Error} if the key file is unusable; the caller must not write the config
+ */
 function encryptApiKey(plainValue) {
   if (typeof plainValue !== "string" || !plainValue.trim()) return "";
-  try {
-    const key = getOrCreateEncryptionKey();
-    const iv = crypto.randomBytes(IV_BYTES);
-    const cipher = crypto.createCipheriv("aes-256-cbc", key, iv);
-    const ciphertext = Buffer.concat([
-      cipher.update(plainValue, "utf8"),
-      cipher.final(),
-    ]);
-    return ENC_PREFIX + Buffer.concat([iv, ciphertext]).toString("base64");
-  } catch (err) {
-    console.error("Failed to encrypt api_key:", err.message);
-    return plainValue;
-  }
+  return cipher.encryptSecret(plainValue, readKeyFileText({ create: true }));
 }
 
-function decryptKeySeed(encryptedValue) {
-  try {
-    const b64 = encryptedValue.slice(ENC_PREFIX.length);
-    const buf = Buffer.from(b64, "base64");
-    if (buf.length < IV_BYTES) return "";
-    const iv = buf.subarray(0, IV_BYTES);
-    const ciphertext = buf.subarray(IV_BYTES);
-    const key = getOrCreateEncryptionKey();
-    const decipher = crypto.createDecipheriv("aes-256-cbc", key, iv);
-    return Buffer.concat([
-      decipher.update(ciphertext),
-      decipher.final(),
-    ]).toString("utf8");
-  } catch (err) {
-    console.error("Failed to decrypt key_seed:", err.message);
-    return "";
-  }
-}
-
-function encryptKeySeed(plainValue) {
-  if (typeof plainValue !== "string" || !plainValue.trim()) return "";
-  try {
-    const key = getOrCreateEncryptionKey();
-    const iv = crypto.randomBytes(IV_BYTES);
-    const cipher = crypto.createCipheriv("aes-256-cbc", key, iv);
-    const ciphertext = Buffer.concat([
-      cipher.update(plainValue, "utf8"),
-      cipher.final(),
-    ]);
-    return ENC_PREFIX + Buffer.concat([iv, ciphertext]).toString("base64");
-  } catch (err) {
-    console.error("Failed to encrypt key_seed:", err.message);
-    return plainValue;
-  }
+/**
+ * Decrypt a stored API key.
+ * @param {string} encryptedValue
+ * @returns {string} plaintext
+ * @throws {Error} if the value cannot be authenticated with the current key
+ */
+function decryptApiKey(encryptedValue) {
+  return cipher.decryptSecret(encryptedValue, readKeyFileText({ create: false }));
 }
 
 module.exports = {
-  ENC_PREFIX,
-  KEY_BYTES,
-  IV_BYTES,
-  getOrCreateEncryptionKey,
+  ENC_PREFIX: cipher.V1_PREFIX,
   isEncryptedApiKey,
-  isEncryptedKeySeed,
+  isLegacyApiKeyFormat,
   encryptApiKey,
   decryptApiKey,
-  encryptKeySeed,
-  decryptKeySeed,
+  clearEncryptionKeyCache,
 };

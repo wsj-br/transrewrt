@@ -5,16 +5,21 @@
 const { dialog } = require("electron");
 const fs = require("fs");
 const path = require("path");
-const { ZipArchive } = require("archiver");
 const {
   BACKUP_FORMAT,
   BACKUP_VERSION,
-  zipBufferToMap,
+  zipMapToBuffer,
+  openBackupArchive,
   configBackupFileStem,
 } = require("../shared/configBackup/zipUtils.js");
+const { encryptArchive } = require("../shared/configBackup/archiveCrypto.js");
+const { MIN_PASSPHRASE_LENGTH, ENCRYPTED_BACKUP_EXTENSION } = require("../shared/configBackup/constants.js");
+const { snapshotFiles, restoreFilesFromSnapshot } = require("../shared/configBackup/restoreStage.js");
 const { sql, promptTargetLanguageToDb } = require("../shared/db/appSchema.js");
 const { getConfigFilePath, getStateFilePath, getKeyFilePath } = require("./configPath");
 const { getDbUnavailableMessage } = require("./appDb");
+const { writeFileAtomicSync, writeJsonFileAtomicSync } = require("../shared/atomicWrite.js");
+const { clearEncryptionKeyCache } = require("./encryption");
 
 function readJsonFileRaw(filePath) {
   try {
@@ -29,9 +34,7 @@ function readJsonFileRaw(filePath) {
 }
 
 function writeJsonFileRaw(filePath, obj) {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(obj && typeof obj === "object" ? obj : {}, null, 2), "utf8");
+  writeJsonFileAtomicSync(filePath, obj && typeof obj === "object" ? obj : {});
 }
 
 function parseJsonEntry(map, key, fallback) {
@@ -166,8 +169,9 @@ function restoreUsageDataFromMap(d, map) {
   }
 }
 
-function applyElectronRestore(getDb, userDataPath, zipBuffer, clearHistory, restoreUsageData) {
-  const map = zipBufferToMap(zipBuffer);
+async function applyElectronRestore(getDb, userDataPath, fileBuffer, clearHistory, restoreUsageData, passphrase, failAfter) {
+  const opened = await openBackupArchive(fileBuffer, passphrase);
+  const map = opened.map;
   const manifest = parseJsonEntry(map, "manifest.json", null);
   if (!manifest || typeof manifest !== "object") {
     throw new Error("Invalid backup: missing manifest.json");
@@ -176,6 +180,7 @@ function applyElectronRestore(getDb, userDataPath, zipBuffer, clearHistory, rest
   if (manifest.version !== BACKUP_VERSION) throw new Error("Unsupported backup version");
   const origin = manifest.originRuntime;
   if (origin !== "web" && origin !== "electron") throw new Error("Invalid originRuntime");
+  if (typeof failAfter === "function") failAfter("validate");
 
   const d = getDb();
   if (!d) throw new Error(getDbUnavailableMessage());
@@ -183,6 +188,35 @@ function applyElectronRestore(getDb, userDataPath, zipBuffer, clearHistory, rest
   const configPath = getConfigFilePath();
   const statePath = getStateFilePath();
   const keyPath = getKeyFilePath();
+  const filePairs = [
+    { src: configPath, name: "config.json" },
+    { src: statePath, name: "state.json" },
+    { src: keyPath, name: "transrewrt.key" },
+    { src: path.join(userDataPath, "window-state.json"), name: "window-state.json" },
+    { src: path.join(userDataPath, "settings-window-state.json"), name: "settings-window-state.json" },
+  ];
+  const snapshotDir = snapshotFiles(userDataPath, filePairs);
+  if (typeof failAfter === "function") failAfter("snapshot");
+
+  const writeRestoredFiles = () => {
+    const cfg = parseJsonEntry(map, "files/config.json", {});
+    const st = parseJsonEntry(map, "files/state.json", {});
+    writeJsonFileRaw(configPath, cfg);
+    writeJsonFileRaw(statePath, st);
+    const keyBuf = map.get("files/transrewrt.key");
+    if (keyBuf && Buffer.isBuffer(keyBuf) && keyBuf.length > 0) {
+      writeFileAtomicSync(keyPath, keyBuf);
+      clearEncryptionKeyCache();
+    }
+    const wsb = map.get("files/window-state.json");
+    if (wsb && Buffer.isBuffer(wsb) && wsb.length > 0) {
+      writeFileAtomicSync(path.join(userDataPath, "window-state.json"), wsb);
+    }
+    const swsb = map.get("files/settings-window-state.json");
+    if (swsb && Buffer.isBuffer(swsb) && swsb.length > 0) {
+      writeFileAtomicSync(path.join(userDataPath, "settings-window-state.json"), swsb);
+    }
+  };
 
   d.exec("PRAGMA foreign_keys = ON");
   const tx = d.transaction(() => {
@@ -212,69 +246,69 @@ function applyElectronRestore(getDb, userDataPath, zipBuffer, clearHistory, rest
       restoreUsageDataFromMap(d, map);
     }
   });
-  tx();
-
-  const cfg = parseJsonEntry(map, "files/config.json", {});
-  const st = parseJsonEntry(map, "files/state.json", {});
-  writeJsonFileRaw(configPath, cfg);
-  writeJsonFileRaw(statePath, st);
-
-  const keyBuf = map.get("files/transrewrt.key");
-  if (keyBuf && Buffer.isBuffer(keyBuf) && keyBuf.length > 0) {
-    fs.writeFileSync(keyPath, keyBuf);
+  try {
+    writeRestoredFiles();
+    if (typeof failAfter === "function") failAfter("files");
+    tx();
+    if (typeof failAfter === "function") failAfter("db");
+  } catch (err) {
+    restoreFilesFromSnapshot(snapshotDir, filePairs);
+    throw err;
   }
-
-  const wsb = map.get("files/window-state.json");
-  if (wsb && Buffer.isBuffer(wsb) && wsb.length > 0) {
-    fs.writeFileSync(path.join(userDataPath, "window-state.json"), wsb);
-  }
-  const swsb = map.get("files/settings-window-state.json");
-  if (swsb && Buffer.isBuffer(swsb) && swsb.length > 0) {
-    fs.writeFileSync(path.join(userDataPath, "settings-window-state.json"), swsb);
-  }
+  return { ok: true, legacyUnencrypted: opened.legacy };
 }
 
 function registerConfigBackupIpc(ipcMainRef, getDb, userDataPath, reloadConfigCallback) {
   ipcMainRef.handle("configBackup:export", async (_evt, opts) => {
     const includeUsageData = !!(opts && opts.includeUsageData);
+    const passphrase = opts && opts.passphrase;
+    if (typeof passphrase !== "string" || passphrase.length < MIN_PASSPHRASE_LENGTH) {
+      throw new Error(`Passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters`);
+    }
     const { canceled, filePath } = await dialog.showSaveDialog({
       title: "Export configuration backup",
-      defaultPath: `${configBackupFileStem()}.zip`,
-      filters: [{ name: "ZIP", extensions: ["zip"] }],
+      defaultPath: `${configBackupFileStem()}.${ENCRYPTED_BACKUP_EXTENSION}`,
+      filters: [
+        { name: "Encrypted backup", extensions: [ENCRYPTED_BACKUP_EXTENSION] },
+        { name: "All files", extensions: ["*"] },
+      ],
     });
     if (canceled || !filePath) return { ok: false, canceled: true };
     const map = buildElectronBackupMap(getDb, userDataPath, { includeUsageData });
-    await new Promise((resolve, reject) => {
-      const out = fs.createWriteStream(filePath);
-      const archive = new ZipArchive({ zlib: { level: 9 } });
-      out.on("close", resolve);
-      archive.on("error", reject);
-      archive.pipe(out);
-      for (const [name, buf] of map.entries()) {
-        archive.append(buf, { name });
-      }
-      archive.finalize().catch(reject);
-    });
+    const zipBuffer = await zipMapToBuffer(map);
+    const encrypted = await encryptArchive(zipBuffer, passphrase);
+    writeFileAtomicSync(filePath, encrypted);
     return { ok: true, path: filePath, filename: path.basename(filePath) };
   });
 
   ipcMainRef.handle("configBackup:import", async (_evt, opts) => {
     const clearHistory = !!(opts && opts.clearHistory);
     const restoreUsageData = !!(opts && opts.restoreUsageData);
+    const passphrase = typeof opts?.passphrase === "string" ? opts.passphrase : "";
     let filePath = opts && opts.filePath;
     if (!filePath) {
       const { canceled, filePaths } = await dialog.showOpenDialog({
         title: "Restore configuration backup",
-        filters: [{ name: "ZIP", extensions: ["zip"] }],
+        filters: [
+          { name: "Backup", extensions: [ENCRYPTED_BACKUP_EXTENSION, "zip"] },
+          { name: "All files", extensions: ["*"] },
+        ],
         properties: ["openFile"],
       });
       if (canceled || !filePaths || !filePaths[0]) return { ok: false, canceled: true };
       filePath = filePaths[0];
     }
     const buf = fs.readFileSync(filePath);
-    applyElectronRestore(getDb, userDataPath, buf, clearHistory, restoreUsageData);
+    const result = await applyElectronRestore(
+      getDb,
+      userDataPath,
+      buf,
+      clearHistory,
+      restoreUsageData,
+      passphrase,
+    );
     if (typeof reloadConfigCallback === "function") reloadConfigCallback();
-    return { ok: true };
+    return { ok: true, legacyUnencrypted: !!result?.legacyUnencrypted };
   });
 }
 

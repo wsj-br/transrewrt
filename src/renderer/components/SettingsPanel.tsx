@@ -36,6 +36,11 @@ import SettingsGlossaryTab from "./SettingsGlossaryTab";
 import HeaderLanguageSelector from "./HeaderLanguageSelector";
 import ConfirmModal from "./ConfirmModal";
 import configManager from "../utils/config/configManager";
+import {
+  configuredFlagForSecret,
+  hasSecretSettingValue,
+  isSecretSettingKey,
+} from "../utils/config/secretSettings";
 import webAPI from "../utils/api/webApiClient";
 import {
   canonicalModelIdFromPresetModelId,
@@ -270,7 +275,12 @@ const SettingsPanel = ({ openToTab, onOpenToTabConsumed }) => {
   }, [activeTab, allModels, fetchModelScores]);
 
   const handleSettingChange = (key, value) => {
-    setLocalSettings((prev) => ({ ...prev, [key]: value }));
+    if (isSecretSettingKey(key)) {
+      // Keep the secret value out of React state: only the configured flag is shown.
+      setLocalSettings((prev) => ({ ...prev, [configuredFlagForSecret(key)]: hasSecretSettingValue(value) }));
+    } else {
+      setLocalSettings((prev) => ({ ...prev, [key]: value }));
+    }
     setSetting(key, value);
   };
 

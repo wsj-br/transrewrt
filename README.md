@@ -35,14 +35,14 @@ AI-powered text tool for **translate**, **rewrite**, and **transform** with cust
 docker pull ghcr.io/wsj-br/transrewrt:latest
 
 docker run -d \
-  -p 5000:5000 \
+  -p 127.0.0.1:5000:5000 \
   -v transrewrt-data:/app/data \
   -e PROVIDER_API_KEY=your-key \
   --name transrewrt \
   ghcr.io/wsj-br/transrewrt:latest
 ```
 
-Replace `PROVIDER_API_KEY` with your provider variable (for example `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`). Open [http://localhost:5000](http://localhost:5000) and change the default admin password. Keys are set via environment variables (not the web UI).
+Replace `PROVIDER_API_KEY` with your provider variable (for example `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`). Open [http://localhost:5000](http://localhost:5000) and change the default admin password. Keys are set via environment variables (not the web UI). The published port is bound to loopback; put a TLS reverse proxy in front before exposing the app on a network.
 
 **Windows** — Download `Transrewrt Setup x.y.z.exe` from [Releases](https://github.com/wsj-br/transrewrt/releases), install, then add keys in **Settings → API**.
 

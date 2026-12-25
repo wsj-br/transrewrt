@@ -11,11 +11,37 @@ Use conventional types (Added, Changed, Fixed, etc.) and short descriptions.
 
 ## Unreleased
 
+- **Changed**: Config, state, key, and backup-restore files are written atomically (temp file, fsync, rename, mode 0600), and failed config writes return an error instead of reporting success.
+- **Changed**: Database schema changes run as ordered, versioned migrations recorded in `schema_migrations`, each in a transaction, with a pre-migration backup of existing databases.
+- **Fixed**: Custom prompt replace and merge imports run in one transaction after validating the payload, so a failed import keeps the existing prompts.
+- **Changed**: Provider API keys use AES-256-GCM (`enc:v2:`). Legacy values still decrypt and are re-encrypted on save. Encryption failures abort the config write instead of storing plaintext, and undecryptable values are kept rather than blanked.
+- **Removed**: Unused legacy key-seed encryption helpers.
+- **Changed**: Usage and history are owned by immutable account IDs instead of usernames. Legacy rows are backfilled only when the username matches one account; unmatched rows are quarantined (admin-visible only). Renames keep history attached.
+- **Changed**: Deleting an account removes its history text, sessions, preferences, prompts, and glossary, and detaches its usage metrics so cost totals stay accurate.
+- **Fixed**: Any signed-in user could delete every account's usage and history. Self-service delete routes now act only on the caller's rows, and global deletes moved to admin-only `/api/admin/calls` routes.
+- **Changed**: Provider API keys never reach the renderer or browser. Config responses carry `<key>_configured` flags only, OpenRouter cost lookups run in the main process from a validated generation ID, and admins set or clear web keys through `PUT` and `DELETE /api/config/secrets/:key`.
+- **Changed**: Settings saves never clear a provider key by omission: a blank key in a snapshot keeps the stored value, and the server rejects non-string secret values.
+- **Fixed**: Glossary terms for the selected language pair reach translate prompts, including fallback attempts. Translate, rewrite, and transform take typed request objects, so a dropped argument fails typecheck.
+- **Changed**: The server records each LLM call when it starts and finalizes it on completion, abort, error, or timeout, in one transaction. Web and Electron both use this path; the client no longer writes call records or cost totals.
+- **Changed**: Call cost is stored as unknown rather than zero unless the provider reports a positive cost or a generation lookup confirms it.
+- **Added**: Explicit deadlines for provider calls: headers, idle, and overall limits for streams, and a single timeout for catalogs, provider checks, presets, and generation lookups.
+- **Added**: Per-IP and per-user rate limits on login and LLM streams, a per-user concurrency limit, and 429 or 503 responses with `Retry-After`.
+- **Changed**: `GET /api/status` is local and no longer calls the provider; the provider check is admin-only at `GET /api/status/provider` with a 60-second cache.
+- **Removed**: The client call-log write route (`POST /api/calls`), the desktop `appDb:log` writer, and the web `GET /api/llm/generation` route.
+- **Fixed**: Calls left running by a crash or restart are marked interrupted at startup instead of staying in progress.
+- **Changed**: Production session cookies are `Secure; HttpOnly; SameSite=Strict`. Startup fails on an unsafe public HTTP session setup. The default listen address is loopback; Docker publishes `127.0.0.1:5000`.
+- **Added**: Baseline security headers on every HTTP response, and HSTS when the request is already HTTPS.
+- **Changed**: Electron denies navigation away from `app://`, opens only `https:` URLs externally, writes debug files through fixed names under `userData`, and rejects IPC from untrusted frames.
+- **Changed**: Production CSP no longer allows inline scripts or `connect-src *`.
+- **Changed**: Configuration backups are encrypted with a user passphrase (scrypt and AES-256-GCM). Restore still accepts older unencrypted ZIP files, with a warning. The UI states that the archive contains secrets and requires at least 12 characters.
 - **Fixed**: presets-check keeps a still-available preset model while it stays close to the top pick, so near-equal models no longer swap day to day; logs show old and new score or price and a per-run decision trace.
+- **Added**: presets-check decision trace records each slot's current-id availability, ranking, and drop reason, and each run logs benchmark cache freshness.
 - **Fixed**: Removed the unsupported workspace skill-directory override to avoid pnpm configuration warnings.
 - **Fixed**: Migrated deprecated pnpm audit and peer dependency settings.
+- **Fixed**: `pnpm install` postinstall no longer fails with `extract needs input or file` by pinning `@electron/rebuild`'s node-gyp to 13.x, which supports the tar 8 override.
 - **Fixed**: Removed stale build permissions, unused `uuid` and `yauzl` overrides, redundant dependency overrides, and an obsolete audit exception.
 - **Changed**: Suppressed pnpm update notices for the exact deprecated versions still required by Electron packaging.
+- **Changed**: `clean-workspace` scripts prune only unused Docker images and no longer remove stopped containers, networks, or volumes.
 
 ## [1.7.2] - 2026-11-14
 

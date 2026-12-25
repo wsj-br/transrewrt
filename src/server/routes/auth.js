@@ -5,8 +5,10 @@
  */
 
 const crypto = require("crypto");
+const { createRateLimiter } = require("../../shared/admission");
 const express = require("express");
 const argon2 = require("argon2");
+const { sessionCookieHeader } = require("../utils/sessionConfig");
 
 async function hashPassword(password) {
   return argon2.hash(password, {
@@ -33,12 +35,8 @@ function parseCookie(cookieHeader) {
 }
 
 function getClientIp(req) {
-  const forwarded = req.headers["x-forwarded-for"];
-  if (forwarded) {
-    const first = typeof forwarded === "string" ? forwarded.split(",")[0] : forwarded[0];
-    if (first) return first.trim();
-  }
-  return req.socket?.remoteAddress || req.connection?.remoteAddress || "";
+  // req.ip honours Express trust proxy. Untrusted X-Forwarded-For must not choose the client.
+  return req.ip || req.socket?.remoteAddress || "";
 }
 
 /**
@@ -65,10 +63,7 @@ module.exports = function createAuth(getDb, configFile, appDb, log) {
       .prepare("UPDATE sessions SET expires_at = ?, last_seen_at = ?, last_ip = ? WHERE id = ?")
       .run(expiresAt, now, ip || null, sessionId);
     if (result.changes === 0) return;
-    res.setHeader(
-      "Set-Cookie",
-      `transrewrt_session=${sessionId}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`,
-    );
+    res.setHeader("Set-Cookie", sessionCookieHeader(sessionId, { maxAge }));
   }
 
   /** Must match src/renderer/constants.js DEFAULT_ADMIN_USERNAME */
@@ -107,20 +102,14 @@ module.exports = function createAuth(getDb, configFile, appDb, log) {
     if (Number(row.expires_at) <= now) {
       db.prepare("DELETE FROM sessions WHERE id = ?").run(sessionId);
       log.info("[AUTH] 401: session expired; removed session from DB");
-      res.setHeader(
-        "Set-Cookie",
-        "transrewrt_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
-      );
+      res.setHeader("Set-Cookie", sessionCookieHeader("", { maxAge: 0 }));
       return res.status(401).json({ error: "Authentication required" });
     }
 
     const user = db.prepare("SELECT id, username, role, must_change_password FROM users WHERE id = ?").get(row.user_id);
     if (!user) {
       db.prepare("DELETE FROM sessions WHERE id = ?").run(sessionId);
-      res.setHeader(
-        "Set-Cookie",
-        "transrewrt_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
-      );
+      res.setHeader("Set-Cookie", sessionCookieHeader("", { maxAge: 0 }));
       return res.status(401).json({ error: "Authentication required" });
     }
 
@@ -158,7 +147,15 @@ module.exports = function createAuth(getDb, configFile, appDb, log) {
     }
   });
 
-  router.post("/login", async (req, res) => {
+  /** Failed and successful logins alike count, so password guessing from one address is throttled. */
+  const loginRateLimit = createRateLimiter({
+    windowMs: 15 * 60_000,
+    max: 20,
+    keyFn: (req) => req.ip || null,
+    message: "Too many login attempts. Try again later.",
+  });
+
+  router.post("/login", loginRateLimit, async (req, res) => {
     try {
       const { username, password } = req.body || {};
       if (!username || typeof username !== "string" || !password || typeof password !== "string") {
@@ -198,10 +195,7 @@ module.exports = function createAuth(getDb, configFile, appDb, log) {
 
       res
         .status(200)
-        .setHeader(
-          "Set-Cookie",
-          `transrewrt_session=${sessionId}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`,
-        )
+        .setHeader("Set-Cookie", sessionCookieHeader(sessionId, { maxAge }))
         .json({
           success: true,
           username: user.username,
@@ -252,10 +246,7 @@ module.exports = function createAuth(getDb, configFile, appDb, log) {
       }
       res
         .status(200)
-        .setHeader(
-          "Set-Cookie",
-          "transrewrt_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
-        )
+        .setHeader("Set-Cookie", sessionCookieHeader("", { maxAge: 0 }))
         .json({ success: true });
     } catch (err) {
       log.error("[API] POST /api/auth/logout - Error: " + err.message, { stack: err.stack });

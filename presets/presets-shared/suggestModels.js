@@ -226,21 +226,41 @@ function devKeys(keys) {
 }
 
 /**
+ * Why a catalog entry is kept out of the ranking pool, or null when it is eligible.
+ * @param {object} entry
+ * @param {object} suggestion normalizeSuggestion result
+ * @returns {"missing_id"|"expired"|"workflow_filtered"|"chat_filtered"|"free_route_filtered"|"paid_route_filtered"|null}
+ */
+function ineligibleReason(entry, suggestion) {
+  if (!entry || !String(entry.id || "").trim()) return "missing_id";
+  if (isExpirationDatePast(entry.expiration_date)) return "expired";
+  if (!isTransrewrtWorkflowModel(entry)) return "workflow_filtered";
+  const name = modelDisplayName(entry);
+  const described = { id: entry.id, ...(name ? { name } : {}) };
+  if (!isChatWorkflowModel(described)) return "chat_filtered";
+  const free = isFreeRoute(entry.id);
+  if (suggestion.profile === "free") return free ? null : "paid_route_filtered";
+  return free ? "free_route_filtered" : null;
+}
+
+/**
+ * Why the current id is missing from the ranking, for the decision trace.
+ * @param {{ entry: object|null, inCatalog: boolean, suggestion: object }} opts
+ *   entry: the raw catalog row with the same id, or null; inCatalog: id is in the usable id set
+ * @returns {"missing_from_catalog"|"batch_route_omitted"|"not_ranked"|"expired"|"workflow_filtered"|"chat_filtered"|"free_route_filtered"|"paid_route_filtered"}
+ */
+function rankingDropReason(opts) {
+  if (!opts.entry) return "missing_from_catalog";
+  if (!opts.inCatalog) return "batch_route_omitted";
+  return ineligibleReason(opts.entry, opts.suggestion) || "not_ranked";
+}
+
+/**
  * @param {object} suggestion normalizeSuggestion result
  * @param {object[]} catalog
  */
 function eligibleCatalog(catalog, provider, suggestion) {
-  const freeProfile = suggestion.profile === "free";
-  return (catalog || []).filter((entry) => {
-    if (!entry || !String(entry.id || "").trim()) return false;
-    if (isExpirationDatePast(entry.expiration_date)) return false;
-    const name = modelDisplayName(entry);
-    const described = { id: entry.id, ...(name ? { name } : {}) };
-    if (!isTransrewrtWorkflowModel(entry) || !isChatWorkflowModel(described)) return false;
-    const free = isFreeRoute(entry.id);
-    if (freeProfile) return free;
-    return !free;
-  });
+  return (catalog || []).filter((entry) => ineligibleReason(entry, suggestion) === null);
 }
 
 /**
@@ -633,4 +653,6 @@ module.exports = {
   isFreeRoute,
   catalogRatesPerMillion,
   roundMoney,
+  ineligibleReason,
+  rankingDropReason,
 };

@@ -14,6 +14,7 @@ import {
 } from "../utils/misc/apiErrorDisplay";
 import { SOURCE_LOCALE } from "../i18n";
 import { MAX_TRANSLATE_VERSIONS } from "../constants/translateVersions";
+import { resolveRunGlossaryTerms } from "../../shared/llm/translatePrompt.js";
 
 const MAX_REWRITE_VERSIONS = MAX_TRANSLATE_VERSIONS;
 
@@ -193,15 +194,14 @@ export function useProcessing({
       tpsCalculationRef.current = { startTime: Date.now(), tokens: 0 };
 
       try {
-        const result = await translate(
+        const result = await translate({
           text,
-          targetLanguage,
-          activeModel,
-          sourceLanguage === "Detect Language" ? null : sourceLanguage,
+          targetLang: targetLanguage,
+          model: activeModel,
+          sourceLang: sourceLanguage === "Detect Language" ? null : sourceLanguage,
           signal,
-          null,
-          glossaryTerms,
-        );
+          glossaryTerms: resolveRunGlossaryTerms(!!settings.use_glossary, glossaryTerms),
+        });
 
         if (timerRef.current) {
           clearInterval(timerRef.current);
@@ -317,6 +317,7 @@ export function useProcessing({
       sourceLanguage,
       activeModel,
       settings.auto_copy,
+      settings.use_glossary,
       translate,
       glossaryTerms,
       setOutputTextTranslate,
@@ -540,13 +541,13 @@ export function useProcessing({
     tpsCalculationRef.current = { startTime: Date.now(), tokens: 0 };
 
     try {
-      const result = await rewrite(
+      const result = await rewrite({
         text,
-        rewriteMode,
-        activeModel,
-        abortControllerRef.current.signal,
-        sourceLanguage === "Detect Language" ? null : sourceLanguage,
-      );
+        mode: rewriteMode,
+        model: activeModel,
+        signal: abortControllerRef.current.signal,
+        sourceLang: sourceLanguage === "Detect Language" ? null : sourceLanguage,
+      });
 
       if (timerRef.current) {
         clearInterval(timerRef.current);
@@ -879,7 +880,13 @@ export function useProcessing({
       tpsCalculationRef.current = { startTime: Date.now(), tokens: 0 };
 
       try {
-        const result = await transform(text, promptConfig, activeModel, signal, statedFromLang);
+        const result = await transform({
+          text,
+          promptConfig,
+          model: activeModel,
+          signal,
+          statedFromLang,
+        });
 
         if (timerRef.current) {
           clearInterval(timerRef.current);

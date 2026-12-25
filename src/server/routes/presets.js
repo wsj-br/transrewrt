@@ -5,6 +5,7 @@
  */
 
 const fs = require("fs");
+const { fetchWithTimeout } = require("../../shared/llm/deadlines");
 const path = require("path");
 const express = require("express");
 const {
@@ -43,10 +44,15 @@ function readMergedPresets(presetsPath, defaultPresetsPath) {
   return loadBundledDefault(defaultPresetsPath);
 }
 
+/** The remote presets download must not stall the server or the sync loop. */
+const PRESETS_FETCH_TIMEOUT_MS = 15_000;
+
 async function fetchRemotePresets() {
-  const res = await fetch(PRESETS_REMOTE_URL, {
-    headers: { "User-Agent": "transrewrt-server-presets" },
-  });
+  const res = await fetchWithTimeout(
+    PRESETS_REMOTE_URL,
+    { headers: { "User-Agent": "transrewrt-server-presets" } },
+    PRESETS_FETCH_TIMEOUT_MS,
+  );
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const text = await res.text();
   const parsed = parsePresetsJson(text);

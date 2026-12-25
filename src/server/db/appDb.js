@@ -55,41 +55,16 @@ function initDb(dataDir, logger) {
     db = new Database(DB_PATH);
     db.pragma("journal_mode = WAL");
     db.pragma("synchronous = NORMAL");
-    applyAppSchema(db);
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS users (
-        id TEXT PRIMARY KEY,
-        username TEXT NOT NULL UNIQUE,
-        password_hash TEXT NOT NULL,
-        role TEXT NOT NULL DEFAULT 'user',
-        created_at INTEGER NOT NULL,
-        last_login INTEGER,
-        last_update INTEGER NOT NULL,
-        must_change_password INTEGER NOT NULL DEFAULT 0
-      )
-    `);
-    db.exec("CREATE INDEX IF NOT EXISTS idx_users_username ON users (username)");
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS sessions (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        last_seen_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL,
-        last_ip TEXT,
-        FOREIGN KEY (user_id) REFERENCES users(id)
-      )
-    `);
-    db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions (expires_at)");
-    db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_last_seen_at ON sessions (last_seen_at)");
-    db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id)");
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS user_preferences (
-        user_id TEXT PRIMARY KEY,
-        data TEXT NOT NULL,
-        FOREIGN KEY (user_id) REFERENCES users(id)
-      )
-    `);
+    const schemaResult = applyAppSchema(db);
+    if (schemaResult.backupPath) {
+      log.info(`[SERVER] Database backed up before migrations: ${schemaResult.backupPath}`);
+    }
+    const quarantined = db
+      .prepare("SELECT COUNT(*) AS n FROM api_calls WHERE user_id IS NULL AND username IS NOT NULL AND username <> ''")
+      .get().n;
+    if (quarantined > 0) {
+      log.warn(`[SERVER] ${quarantined} legacy usage row(s) have no unambiguous owner and are quarantined (admin-visible only).`);
+    }
     db.exec("DROP TABLE IF EXISTS app_meta");
   } catch (err) {
     log.error("[SERVER] Failed to init SQLite DB: " + err.message, { stack: err.stack });

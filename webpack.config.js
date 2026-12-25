@@ -23,7 +23,10 @@ module.exports = (env, argv) => {
   // Use "web" in dev so the bundle served by webpack-dev-server has no runtime require() calls
   // (renderer has nodeIntegration: false). Production already loads from file with target "web".
   target: "web",
-  entry: "./src/renderer/index.tsx",
+  entry: {
+    "theme-boot": "./src/renderer/theme-boot.js",
+    main: "./src/renderer/index.tsx",
+  },
   // TypeScript: webpack can resolve .ts/.tsx via babel-loader (preset-typescript)
 
   output: {
@@ -97,8 +100,13 @@ module.exports = (env, argv) => {
     new HtmlWebpackPlugin({
       template: "./src/renderer/index.html",
       favicon: path.resolve(__dirname, "images/transrewrt_logo.ico"),
-      // Production: no 'unsafe-eval' (Electron security). Dev: allow 'unsafe-eval' for React Refresh / HMR.
-      cspScriptSrc: isDevelopment ? "'self' 'unsafe-inline' 'unsafe-eval'" : "'self' 'unsafe-inline'",
+      chunks: ["theme-boot", "vendors", "main"],
+      chunksSortMode: "manual",
+      // Production: scripts are files only (no inline). Dev: React Refresh / HMR need eval.
+      cspScriptSrc: isDevelopment ? "'self' 'unsafe-inline' 'unsafe-eval'" : "'self'",
+      cspConnectSrc: isDevelopment
+        ? "'self' ws://localhost:* ws://127.0.0.1:* http://localhost:* http://127.0.0.1:*"
+        : "'self'",
     }),
     !isDevelopment && new MiniCssExtractPlugin({
       filename: "[name].css",
@@ -143,7 +151,7 @@ module.exports = (env, argv) => {
   optimization: {
     usedExports: true,
     splitChunks: {
-      chunks: 'all',
+      chunks: (chunk) => chunk.name !== "theme-boot",
       maxInitialRequests: 8,
       cacheGroups: {
         vendors: {

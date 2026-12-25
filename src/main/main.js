@@ -34,12 +34,16 @@ const {
   getDefaultConfigPathForLoad,
   getStateFilePath,
 } = require("./configPath");
-const { isEncryptedApiKey, encryptApiKey, decryptApiKey } = require("./encryption");
+const { isEncryptedApiKey, isLegacyApiKeyFormat, encryptApiKey, decryptApiKey } = require("./encryption");
+const { writeFileAtomicSync, writeJsonFileAtomicSync } = require("../shared/atomicWrite.js");
+const { encryptConfigSecrets } = require("./secretCipher");
 const { registerConfigIpc } = require("./ipc/configIpc");
 const { registerPresetsIpc, ensureUserPresetsOnDisk } = require("./ipc/presetsIpc");
 const { registerApiIpc } = require("./ipc/apiIpc");
 const { registerLlmIpc } = require("./ipc/llmIpc");
 const { registerWindowIpc } = require("./ipc/windowIpc");
+const { installIpcSenderGuard } = require("./ipc/trustedSender");
+const { attachWindowSecurity, isAllowedExternalUrl } = require("./windowSecurity");
 const {
   ENCRYPTED_CONFIG_KEYS,
   ENGINE_IDS,
@@ -151,9 +155,17 @@ function loadConfigFromFile() {
     if (normalizedTheme !== merged.theme) {
       merged.theme = normalizedTheme;
     }
+    let needsRewrite = false;
     for (const field of ENCRYPTED_CONFIG_KEYS) {
       if (merged[field] != null && isEncryptedApiKey(merged[field])) {
-        merged[field] = decryptApiKey(merged[field]);
+        const stored = merged[field];
+        try {
+          merged[field] = decryptApiKey(stored);
+          if (isLegacyApiKeyFormat(stored)) needsRewrite = true;
+        } catch (err) {
+          // Keep the ciphertext: the next save re-encrypts unchanged ciphertext as-is instead of writing "".
+          console.error(`[config] Cannot decrypt ${field}: ${err.message}`);
+        }
       }
     }
     stateFromConfigForMigration = {};
@@ -164,15 +176,8 @@ function loadConfigFromFile() {
     const stripped = stripStateKeysAndDeprecated(merged);
     const synced = syncMissingEnvKeysIntoConfig(stripped);
     configCache = synced.next;
-    if (!fs.existsSync(configPath) && Object.keys(defaultConfig).length > 0) {
-      const dir = path.dirname(configPath);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(
-        configPath,
-        JSON.stringify(configCache, null, 2),
-        "utf8",
-      );
-    } else if (synced.changed) {
+    // Plaintext must never reach config.json unencrypted, so first-run and env-sourced writes go through the encrypting saver.
+    if ((!fs.existsSync(configPath) && Object.keys(defaultConfig).length > 0) || synced.changed || needsRewrite) {
       saveConfigToFile(configCache);
     }
     return configCache;
@@ -199,30 +204,28 @@ function canonicalConfigString(config) {
   );
 }
 
+/**
+ * Persist config.json. Every secret is encrypted before anything is written; if any encryption fails the
+ * whole save is aborted and the existing file is left untouched (fail closed, no plaintext on disk).
+ * @returns {boolean} true when the file on disk matches the config
+ */
 function saveConfigToFile(config) {
   try {
     const configPath = getConfigFilePath();
-    const dir = path.dirname(configPath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     let current = {};
     if (fs.existsSync(configPath)) {
       try {
         const raw = fs.readFileSync(configPath, "utf8");
         if (raw.trim()) current = JSON.parse(raw);
-      } catch { /* ignore */ }
+      } catch { /* unreadable file is replaced below; it is parsed as empty */ }
     }
-    const toWrite = { ...config };
-    for (const field of ENCRYPTED_CONFIG_KEYS) {
-      if (typeof toWrite[field] === "string" && toWrite[field].trim() !== "") {
-        toWrite[field] = encryptApiKey(toWrite[field]);
-      }
-    }
+    const toWrite = encryptConfigSecrets(config, ENCRYPTED_CONFIG_KEYS, encryptApiKey);
     if (canonicalConfigString(current) === canonicalConfigString(toWrite))
       return true;
-    fs.writeFileSync(configPath, JSON.stringify(toWrite, null, 2), "utf8");
+    writeJsonFileAtomicSync(configPath, toWrite);
     return true;
   } catch (err) {
-    console.error("Failed to save config in main:", err);
+    console.error("Failed to save config in main:", err.message);
     return false;
   }
 }
@@ -251,18 +254,16 @@ function loadStateFromFile() {
 function saveStateToFile(state) {
   try {
     const statePath = getStateFilePath();
-    const dir = path.dirname(statePath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     let current = {};
     if (fs.existsSync(statePath)) {
       try {
         const raw = fs.readFileSync(statePath, "utf8");
         if (raw.trim()) current = JSON.parse(raw);
-      } catch { /* ignore */ }
+      } catch { /* unreadable file is replaced below; it is parsed as empty */ }
     }
     if (canonicalConfigString(current) === canonicalConfigString(state))
       return true;
-    fs.writeFileSync(statePath, JSON.stringify(state, null, 2), "utf8");
+    writeJsonFileAtomicSync(statePath, state);
     return true;
   } catch (err) {
     console.error("Failed to save state in main:", err);
@@ -305,7 +306,7 @@ const saveWindowState = (win) => {
       height: bounds.height,
       isMaximized: win.isMaximized(),
     };
-    fs.writeFileSync(statePath, JSON.stringify(state));
+    writeFileAtomicSync(statePath, JSON.stringify(state));
   } catch (err) {
     console.error("Failed to save window state:", err);
   }
@@ -337,7 +338,7 @@ const saveSettingsWindowState = (win) => {
       width: bounds.width,
       height: bounds.height,
     };
-    fs.writeFileSync(statePath, JSON.stringify(state));
+    writeFileAtomicSync(statePath, JSON.stringify(state));
   } catch (err) {
     console.error("Failed to save settings window state:", err);
   }
@@ -449,6 +450,10 @@ const createWindow = () => {
     mainWindow.maximize();
   }
   applyLinuxWindowIcon(mainWindow);
+  attachWindowSecurity(mainWindow, {
+    isDev: process.env.NODE_ENV === "development",
+    openExternal: (url) => shell.openExternal(url),
+  });
 
   mainWindow.on("resize", () => saveWindowState(mainWindow));
   mainWindow.on("move", () => saveWindowState(mainWindow));
@@ -540,6 +545,10 @@ const createSettingsWindow = () => {
     autoHideMenuBar: true,
   });
   applyLinuxWindowIcon(settingsWindow);
+  attachWindowSecurity(settingsWindow, {
+    isDev: process.env.NODE_ENV === "development",
+    openExternal: (url) => shell.openExternal(url),
+  });
 
   settingsWindow.setMenuBarVisibility(false);
   settingsWindow.setMinimumSize(780, 300);
@@ -587,6 +596,8 @@ function getBuildTimestamp() {
   }
 }
 
+installIpcSenderGuard(ipcMain, () => process.env.NODE_ENV === "development");
+
 // Register IPC handlers
 registerConfigIpc(ipcMain, {
   getConfigCache: () => configCache,
@@ -607,7 +618,7 @@ registerConfigIpc(ipcMain, {
 });
 registerPresetsIpc(ipcMain, () => configCache);
 registerApiIpc(ipcMain, () => configCache);
-registerLlmIpc(ipcMain, () => configCache, () => app.getPath("userData"));
+registerLlmIpc(ipcMain, () => configCache, () => app.getPath("userData"), () => getDb());
 registerWindowIpc(ipcMain, createSettingsWindow);
 
 ipcMain.on("theme:systemPrefersDark", (event) => {
@@ -622,16 +633,19 @@ ipcMain.handle("get-os-username", () => {
   }
 });
 
+const MAX_CLIPBOARD_CHARS = 1_000_000;
+
 /** System clipboard (no user-gesture requirement; used for auto-copy after async LLM runs). */
 ipcMain.handle("clipboard:writeText", (_event, text) => {
-  clipboard.writeText(text == null ? "" : String(text));
+  const value = text == null ? "" : String(text);
+  if (value.length > MAX_CLIPBOARD_CHARS) return false;
+  clipboard.writeText(value);
   return true;
 });
 
 ipcMain.handle("shell:openExternal", async (_event, url) => {
-  const candidate = String(url || "").trim();
-  if (!candidate) return false;
-  await shell.openExternal(candidate);
+  if (!isAllowedExternalUrl(url)) return false;
+  await shell.openExternal(String(url).trim());
   return true;
 });
 

@@ -5,7 +5,10 @@ interface ElectronAPI {
   getConfig?: () => Promise<Record<string, unknown>>;
   setConfig?: (key: string, value: unknown) => Promise<unknown>;
   setAllConfig?: (config: Record<string, unknown>) => Promise<unknown>;
-  getSecretsForRequest?: () => Promise<unknown>;
+  getGenerationUsage?: (payload: { generationId: string; modelId?: string }) => Promise<{
+    status: number;
+    usage: { cost: number; prompt_tokens: number; completion_tokens: number; total_tokens: number } | null;
+  }>;
   testApiConfiguration?: (opts: unknown) => Promise<unknown>;
   testProviderApiKey?: (opts: unknown) => Promise<unknown>;
   openSettings?: () => void;
@@ -13,7 +16,7 @@ interface ElectronAPI {
   onSettingsUpdated?: (callback: (...args: unknown[]) => void) => void;
   removeSettingsUpdated?: (callback: (...args: unknown[]) => void) => void;
   writeLastApiResult?: (payload: unknown) => Promise<unknown>;
-  writeDebugFile?: (filename: string, data: unknown) => Promise<unknown>;
+  writeDebugFile?: (kind: "models_api_raw" | "models_valid" | "models_api_error", data: unknown) => Promise<unknown>;
   llmStream?: (payload: unknown) => Promise<unknown>;
   llmAbort?: (requestId: string) => Promise<unknown>;
   llmModels?: () => Promise<unknown>;
@@ -23,7 +26,6 @@ interface ElectronAPI {
   openExternalUrl?: (url: string) => Promise<unknown>;
   readThirdPartyNotices?: () => Promise<unknown>;
   getOpenRouterKeyInfo?: () => Promise<unknown>;
-  logApiCall?: (payload: unknown) => Promise<unknown>;
   getTotalCostFromDatabase?: () => Promise<{ total_cost?: number }>;
   getSummaryByFunction?: (from: unknown, to: unknown) => Promise<unknown[]>;
   getSummaryByModel?: (from: unknown, to: unknown) => Promise<unknown[]>;
@@ -53,7 +55,7 @@ interface ElectronAPI {
     delete?: (id: number) => Promise<unknown>;
     import?: (terms: unknown) => Promise<unknown>;
   };
-  exportConfigBackup?: (opts?: { includeUsageData?: boolean }) => Promise<{
+  exportConfigBackup?: (opts?: { includeUsageData?: boolean; passphrase?: string }) => Promise<{
     ok?: boolean;
     canceled?: boolean;
     filename?: string;
@@ -62,7 +64,8 @@ interface ElectronAPI {
     filePath?: string;
     clearHistory?: boolean;
     restoreUsageData?: boolean;
-  }) => Promise<{ ok?: boolean }>;
+    passphrase?: string;
+  }) => Promise<{ ok?: boolean; legacyUnencrypted?: boolean }>;
   getPathForFile?: (file: File) => string;
   getRuntimePlatform?: () => string;
   getSystemPrefersDark?: () => boolean;

@@ -6,15 +6,20 @@
 const fs = require("fs");
 const path = require("path");
 const { sql } = require("../../shared/db/appSchema.js");
+const { writeFileAtomicSync } = require("../../shared/atomicWrite.js");
 const {
   BACKUP_FORMAT,
   BACKUP_VERSION,
   zipBufferToMap,
+  zipMapToBuffer,
+  openBackupArchive,
 } = require("../../shared/configBackup/zipUtils.js");
+const { encryptArchive } = require("../../shared/configBackup/archiveCrypto.js");
+const { snapshotFiles, restoreFilesFromSnapshot } = require("../../shared/configBackup/restoreStage.js");
 const { mergeKeys, CONFIG_KEY_BY_ENGINE, CUSTOM_CONFIG_KEYS } = require("../../shared/llm");
 const {
   pickUserPreferenceEntries,
-  pickServerGlobalEntries,
+  pickServerGlobalValues,
   isServerGlobalKey,
 } = require("./webConfigKeys.js");
 
@@ -221,12 +226,38 @@ function buildWebBackupMap(opts) {
   return map;
 }
 
+function webRestoreFilePairs(dataDir) {
+  return [
+    { src: path.join(dataDir, "config.json"), name: "config.json" },
+    { src: path.join(dataDir, "state.json"), name: "state.json" },
+    { src: path.join(dataDir, "transrewrt.key"), name: "transrewrt.key" },
+  ];
+}
+
+function assertBackupManifest(map) {
+  const manifest = parseJsonEntry(map, "manifest.json", null);
+  if (!manifest || typeof manifest !== "object") {
+    throw new Error("Invalid backup: missing or bad manifest.json");
+  }
+  if (manifest.format !== BACKUP_FORMAT) {
+    throw new Error("Invalid backup format");
+  }
+  if (manifest.version !== BACKUP_VERSION) {
+    throw new Error("Unsupported backup version");
+  }
+  const origin = manifest.originRuntime;
+  if (origin !== "web" && origin !== "electron") {
+    throw new Error("Invalid originRuntime");
+  }
+  return manifest;
+}
+
 /**
  * @param {object} ctx
- * @param {Buffer} zipBuffer
- * @param {{ clearHistory?: boolean, restoreUsageData?: boolean }} options
+ * @param {Buffer} fileBuffer encrypted envelope or legacy ZIP
+ * @param {{ clearHistory?: boolean, restoreUsageData?: boolean, passphrase?: string }} options
  */
-async function applyWebRestore(ctx, zipBuffer, options) {
+async function applyWebRestore(ctx, fileBuffer, options) {
   const {
     getDb,
     writeConfigFileOnly,
@@ -242,22 +273,13 @@ async function applyWebRestore(ctx, zipBuffer, options) {
 
   const clearHistory = options?.clearHistory === true;
   const restoreUsageData = options?.restoreUsageData === true;
-  const map = zipBufferToMap(zipBuffer);
+  const opened = await openBackupArchive(fileBuffer, options?.passphrase);
+  const map = opened.map;
 
-  const manifest = parseJsonEntry(map, "manifest.json", null);
-  if (!manifest || typeof manifest !== "object") {
-    throw new Error("Invalid backup: missing or bad manifest.json");
-  }
-  if (manifest.format !== BACKUP_FORMAT) {
-    throw new Error("Invalid backup format");
-  }
-  if (manifest.version !== BACKUP_VERSION) {
-    throw new Error("Unsupported backup version");
-  }
+  const manifest = assertBackupManifest(map);
   const origin = manifest.originRuntime;
-  if (origin !== "web" && origin !== "electron") {
-    throw new Error("Invalid originRuntime");
-  }
+
+  if (typeof ctx.failAfter === "function") ctx.failAfter("validate");
 
   const db = getDb();
   if (!db) {
@@ -269,8 +291,31 @@ async function applyWebRestore(ctx, zipBuffer, options) {
     origin === "web" && Array.isArray(usersFromZip) && usersFromZip.length > 0;
 
   let electronStyleConfigWrite = null;
-  let stateToWrite = parseJsonEntry(map, "files/state.json", {});
+  const stateToWrite = parseJsonEntry(map, "files/state.json", {});
   const configFromZip = parseJsonEntry(map, "files/config.json", {});
+  if (!fullWebUserRestore) {
+    const combined = { ...configFromZip, ...stateToWrite };
+    const stripped = stripStateKeysAndDeprecated({ ...combined });
+    electronStyleConfigWrite = pickServerGlobalValues(stripped);
+  }
+
+  const filePairs = webRestoreFilePairs(dataDir);
+  const snapshotDir = snapshotFiles(dataDir, filePairs);
+  if (typeof ctx.failAfter === "function") ctx.failAfter("snapshot");
+
+  const writeRestoredFiles = () => {
+    const configOk = fullWebUserRestore
+      ? writeConfigFileOnly(omitLlmProviderKeysFromConfig(configFromZip))
+      : writeConfigFileOnly(omitLlmProviderKeysFromConfig(electronStyleConfigWrite || {}));
+    const stateOk = writeStateFileOnly(stateToWrite);
+    if (!configOk || !stateOk) {
+      throw new Error("Restore could not write configuration or state files");
+    }
+    const keyBuf = map.get("files/transrewrt.key");
+    if (keyBuf && Buffer.isBuffer(keyBuf) && keyBuf.length > 0) {
+      writeFileAtomicSync(path.join(dataDir, "transrewrt.key"), keyBuf);
+    }
+  };
 
   db.exec("PRAGMA foreign_keys = ON");
 
@@ -328,7 +373,6 @@ async function applyWebRestore(ctx, zipBuffer, options) {
 
     const combined = { ...configFromZip, ...stateToWrite };
     const stripped = stripStateKeysAndDeprecated({ ...combined });
-    electronStyleConfigWrite = pickServerGlobalEntries(stripped, true);
     const userPrefPayload = pickUserPreferenceEntries(stripped);
 
     const allUsers = db.prepare("SELECT id FROM users").all();
@@ -362,19 +406,14 @@ async function applyWebRestore(ctx, zipBuffer, options) {
     }
   });
 
-  tx();
-
-  if (fullWebUserRestore) {
-    writeConfigFileOnly(omitLlmProviderKeysFromConfig(configFromZip));
-    writeStateFileOnly(stateToWrite);
-  } else {
-    writeConfigFileOnly(omitLlmProviderKeysFromConfig(electronStyleConfigWrite || {}));
-    writeStateFileOnly(stateToWrite);
-  }
-
-  const keyBuf = map.get("files/transrewrt.key");
-  if (keyBuf && Buffer.isBuffer(keyBuf) && keyBuf.length > 0) {
-    fs.writeFileSync(path.join(dataDir, "transrewrt.key"), keyBuf);
+  try {
+    writeRestoredFiles();
+    if (typeof ctx.failAfter === "function") ctx.failAfter("files");
+    tx();
+    if (typeof ctx.failAfter === "function") ctx.failAfter("db");
+  } catch (err) {
+    restoreFilesFromSnapshot(snapshotDir, filePairs);
+    throw err;
   }
 
   if (ctx._deferSeedAdmin && typeof seedDefaultAdmin === "function") {
@@ -405,12 +444,21 @@ async function applyWebRestore(ctx, zipBuffer, options) {
       }
     }
   }
+
+  return { ok: true, legacyUnencrypted: opened.legacy };
+}
+
+async function buildEncryptedWebBackup(opts, passphrase) {
+  const map = buildWebBackupMap(opts);
+  const zipBuffer = await zipMapToBuffer(map);
+  return encryptArchive(zipBuffer, passphrase);
 }
 
 module.exports = {
   BACKUP_FORMAT,
   BACKUP_VERSION,
   buildWebBackupMap,
+  buildEncryptedWebBackup,
   zipBufferToMap,
   applyWebRestore,
 };

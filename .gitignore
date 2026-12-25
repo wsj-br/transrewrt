@@ -81,3 +81,6 @@ website/.astro/
 website/.translation-cache/**
 !website/.translation-cache/cache.db
 node_modules
+
+# presets-check server logs copied into dev (not source)
+dev/presets-check_logs.txt

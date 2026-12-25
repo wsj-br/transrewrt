@@ -5,6 +5,7 @@
 
 const express = require("express");
 const { sql } = require("../../shared/db/appSchema.js");
+const { importCustomPrompts } = require("../../shared/db/customPromptsImport.js");
 
 /**
  * @param {function} getDb
@@ -144,53 +145,10 @@ module.exports = function createCustomPromptsRouter(
     try {
       const body = Array.isArray(req.body) ? req.body : req.body?.prompts || [];
       const mode = req.body?.mode || "merge";
-      const now = new Date().toISOString();
-      if (mode === "replace") {
-        db.prepare(sql.CUSTOM_PROMPTS_DELETE_ALL_FOR_USER).run(userId);
+      if (mode !== "merge" && mode !== "replace") {
+        return res.status(400).json({ error: "mode must be 'merge' or 'replace'" });
       }
-      const insert = db.prepare(sql.CUSTOM_PROMPTS_INSERT);
-      const update = db.prepare(sql.CUSTOM_PROMPTS_UPDATE_BY_NAME_FOR_USER);
-      let count = 0;
-      for (const p of body) {
-        if (!p || !p.name) continue;
-        const instructions = typeof p.instructions === "string" ? p.instructions : JSON.stringify(p.instructions || []);
-        const promptInstructions =
-          p.prompt_instructions != null && String(p.prompt_instructions).trim()
-            ? String(p.prompt_instructions).trim()
-            : null;
-        try {
-          insert.run(
-            p.name,
-            p.role || "",
-            instructions,
-            p.output_description ?? "transformed",
-            p.temperature ?? 0.4,
-            promptTargetLanguageToDb(p.target_language),
-            promptInstructions,
-            p.created_at || now,
-            now,
-            userId,
-          );
-          count++;
-        } catch (e) {
-          if (mode === "merge" && /UNIQUE constraint/.test(e.message)) {
-            update.run(
-              p.role || "",
-              instructions,
-              p.output_description ?? "transformed",
-              p.temperature ?? 0.4,
-              promptTargetLanguageToDb(p.target_language),
-              promptInstructions,
-              now,
-              p.name,
-              userId,
-            );
-            count++;
-          } else {
-            throw e;
-          }
-        }
-      }
+      const { count } = importCustomPrompts(db, { userId, prompts: body, mode });
       res.json({ success: true, count });
     } catch (err) {
       log.error("[API] POST /api/custom-prompts/import - Error: " + err.message, { stack: err.stack });

@@ -21,9 +21,23 @@ const createUsersRouter = require("./routes/users");
 const createConfigBackupRouter = require("./routes/configBackup");
 const { createPresetsRouter, startPresetsRemoteSync } = require("./routes/presets");
 const { listLlmEnvVarsPresent } = require("../shared/llm");
+const { recoverInterruptedLlmCalls } = require("../shared/llm/callRecorder");
+const { createRateLimiter } = require("../shared/admission");
+const {
+  listenHost,
+  parseTrustProxy,
+  assertSafeProductionSession,
+} = require("./utils/sessionConfig");
+const { applySecurityHeaders } = require("./utils/securityHeaders");
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+const HOST = listenHost();
+const TRUST_PROXY = parseTrustProxy();
+if (TRUST_PROXY !== null) {
+  app.set("trust proxy", TRUST_PROXY);
+}
+app.use(applySecurityHeaders);
 const CONFIG_PATH =
   process.env.CONFIG_PATH || path.join(__dirname, "..", "..", "data", "config.json");
 const STATE_PATH = path.join(path.dirname(CONFIG_PATH), "state.json");
@@ -126,7 +140,7 @@ const buildTimestamp = readBuildTimestamp();
 if (buildTimestamp) {
   log.info(`[SERVER] Build: ${buildTimestamp}`);
 }
-log.info(`[SERVER] Port: ${PORT}`);
+log.info(`[SERVER] Listen: ${HOST}:${PORT}`);
 if (!DEV_WEB) {
   log.info(`[SERVER] Static app path: ${distPath}`);
 }
@@ -155,6 +169,11 @@ const configFile = createConfigFile(
 );
 
 appDb.initDb(dataDir, log);
+// A restart mid-stream leaves call rows marked running. Mark them interrupted before serving requests.
+if (appDb.getDb()) {
+  const interrupted = recoverInterruptedLlmCalls(appDb.getDb());
+  if (interrupted > 0) log.warn(`[SERVER] Marked ${interrupted} interrupted LLM call(s) from a previous run`);
+}
 let cleanupSessionsInterval = null;
 let presetsRemoteSyncInterval = null;
 if (appDb.getDb()) {
@@ -162,6 +181,17 @@ if (appDb.getDb()) {
 }
 
 app.use(express.json({ limit: "10mb" }));
+
+// Per-IP ceiling on the whole API. Expensive routes add their own per-user limits.
+app.use(
+  "/api",
+  createRateLimiter({
+    windowMs: 60_000,
+    max: 1200,
+    keyFn: (req) => req.ip || null,
+    message: "Too many requests. Wait before trying again.",
+  }),
+);
 
 app.use("/api", (req, res, next) => {
   const start = Date.now();
@@ -201,6 +231,7 @@ app.use(
     auth.setSessionRefreshCookie,
     log,
     dataDir,
+    { getDb: appDb.getDb },
   ),
 );
 app.use(
@@ -279,9 +310,16 @@ async function startServer() {
   presetsRemoteSyncInterval = startPresetsRemoteSync(PRESETS_PATH, DEFAULT_PRESETS_PATH, log);
   log.info(`[SERVER] Presets path: ${PRESETS_PATH}`);
 
-  const server = app.listen(PORT, () => {
+  try {
+    assertSafeProductionSession({ host: HOST, trustProxy: TRUST_PROXY });
+  } catch (err) {
+    log.error("[SERVER] " + err.message);
+    process.exit(1);
+  }
+
+  const server = app.listen(PORT, HOST, () => {
     log.info("=".repeat(60));
-    log.info(`[SERVER] Transrewrt server running at http://localhost:${PORT}`);
+    log.info(`[SERVER] Transrewrt server running at http://${HOST}:${PORT}`);
     log.info(`[SERVER] Config path: ${CONFIG_PATH}`);
     log.info("[SERVER] Loading initial config...");
     log.info("[SERVER] Server ready to accept requests");

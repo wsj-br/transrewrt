@@ -138,13 +138,14 @@ The Node-side LLM stack uses the **[Vercel AI SDK](https://sdk.vercel.ai/)** (`s
 ### Web / Docker
 
 - **Passwords**: User passwords are hashed with **Argon2id** (see [reset-web-password.js](../scripts/reset-web-password.js) and server auth).
-- **Sessions**: Cookie `transrewrt_session` with `HttpOnly` and `SameSite=Strict` ([auth.js](../src/server/routes/auth.js)); add `Secure` when serving over HTTPS. SQLite `sessions` table; periodic cleanup of stalled/expired rows.
+- **Sessions**: Cookie `transrewrt_session` with `HttpOnly`, `SameSite=Strict`, and `Secure` in production ([auth.js](../src/server/routes/auth.js), [sessionConfig.js](../src/server/utils/sessionConfig.js)). SQLite `sessions` table; periodic cleanup of stalled/expired rows. Startup fails if production would issue a non-Secure cookie on a public listener, or Secure cookies on a public listener without `TRUST_PROXY`.
 - **Secrets**: Provider keys live in **server** `config.json` and/or **environment variables**; `GET /api/config` merges **server-global** keys only for **admins** ([webConfigKeys.js](../src/server/utils/webConfigKeys.js), [config route](../src/server/routes/config.js)). Non-admins cannot POST server-global keys.
-- **Transport**: Use **HTTPS** and a secure cookie configuration in production so tokens and SSE are not exposed on the wire.
+- **Transport**: The process listens on loopback by default (`HOST=127.0.0.1`). Docker images listen on `0.0.0.0` inside the container and set `TRUST_PROXY=1`; Compose publishes `127.0.0.1:5000:5000`. Put a TLS reverse proxy in front for remote access. Responses include baseline security headers and HSTS when `req.secure` is true.
+- **Backups**: Full configuration archives are wrapped with a user passphrase (scrypt and AES-256-GCM). They still contain provider keys and password hashes. Older unencrypted ZIP files still restore, with a warning.
 
 ### Shared practices
 
-- **Preload**: Only explicit, narrow IPC surfaces ([preload.js](../src/main/preload.js)); no `nodeIntegration` in renderer for secrets.
+- **Preload**: Only explicit, narrow IPC surfaces ([preload.js](../src/main/preload.js)); no `nodeIntegration` in renderer for secrets. Main validates the sender frame URL, denies navigation away from `app://`, allowlists `https:` before `shell.openExternal`, and writes debug files through fixed names under `userData`.
 - **SQLite**: `PRAGMA foreign_keys = ON` where schema relies on referential integrity (e.g. `action_content` → `api_calls`); see CHANGELOG / `appSchema.js`.
 
 ---

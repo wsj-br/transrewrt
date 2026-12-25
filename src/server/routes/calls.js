@@ -1,5 +1,5 @@
 /**
- * Routes: POST /api/calls, GET /api/calls/total-cost, summary-*, all, history, delete-by-model, DELETE /api/calls, DELETE /api/calls/history
+ * Routes: GET /api/calls/total-cost, summary-*, all, history, delete-by-model, DELETE /api/calls, DELETE /api/calls/history
  * Uses src/shared/db/appSchema.js for SQL and buildWhereFromTo.
  */
 
@@ -12,6 +12,7 @@ const {
   prepareGetAllCallsSql,
 } = require("../../shared/db/appSchema.js");
 const { isHistoryDisabledByEnv } = require("../../shared/historyEnv.js");
+const { requireUser, requireAdmin } = require("../utils/authMiddleware.js");
 
 /**
  * @param {function} getDb
@@ -21,90 +22,31 @@ const { isHistoryDisabledByEnv } = require("../../shared/historyEnv.js");
 module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log) {
   const router = express.Router();
 
-  /** Non-admins may only query their own api_calls rows (ignore ?username=). Admins may pass ?username= on dashboard/export routes. */
-  function getUsernameForCallsQuery(req) {
+  /**
+   * Ownership scope for dashboard and export reads. Non-admins always see only rows owned by their user_id
+   * (?username= is ignored). Admins see every row unless ?username= names an account; that name is resolved to
+   * its immutable id, so a renamed or reused name cannot pull in another account's rows.
+   */
+  function ownershipScope(db, req) {
     if (req.authSession?.role === "admin") {
       const q = req.query.username;
-      return q != null && String(q).trim() !== "" ? String(q).trim() : null;
+      if (q == null || String(q).trim() === "") return null;
+      const row = db.prepare("SELECT id FROM users WHERE LOWER(username) = LOWER(?)").get(String(q).trim());
+      return { userId: row?.id ?? null };
     }
-    return req.authSession?.username ?? null;
+    return { userId: req.authSession?.userId ?? null };
   }
 
-  /** Execution history is always scoped to the signed-in user (admins cannot list others' rows via ?username=). */
-  function getUsernameForHistoryQuery(req) {
-    return req.authSession?.username ?? null;
+  /** Execution history is always the signed-in user's own rows, even for admins. */
+  function historyScope(req) {
+    return { userId: req.authSession?.userId ?? null };
   }
-
-  router.post("/calls", (req, res) => {
-    setSessionRefreshCookie(req, res);
-    const db = getDb();
-    if (!db) {
-      return res.status(503).json({ error: "Database unavailable" });
-    }
-    try {
-      const b = req.body || {};
-      const username = req.authSession?.username ?? b.username ?? null;
-      const timestamp = b.timestamp || new Date().toLocaleString();
-      const type = b.type || "";
-      const model = b.model || "";
-      const source_lang = b.source_lang || "";
-      const target_lang = b.target_lang || "";
-      const rewrite_mode = b.rewrite_mode || "";
-      const transform_prompt = b.transform_prompt ?? null;
-      const prompt_tokens = b.prompt_tokens ?? (b.request_bytes != null ? Math.round(b.request_bytes / 4) : null);
-      const completion_tokens = b.completion_tokens ?? (b.response_bytes != null ? Math.round(b.response_bytes / 4) : null);
-      const dur = b.duration_ms ?? 0;
-      const cost = b.cost ?? 0;
-
-      const insertCall = db.prepare(sql.INSERT_API_CALL);
-      const insertContent = db.prepare(sql.INSERT_ACTION_CONTENT);
-      const runLog = db.transaction(() => {
-        const info = insertCall.run(
-          timestamp,
-          type,
-          model,
-          source_lang,
-          target_lang,
-          rewrite_mode,
-          transform_prompt,
-          prompt_tokens,
-          completion_tokens,
-          dur,
-          cost,
-          b.tps ?? null,
-          username,
-          b.input_chars ?? null,
-          b.input_words ?? null,
-          b.input_paragraphs ?? null,
-          b.output_chars ?? null,
-          b.output_words ?? null,
-          b.output_paragraphs ?? null,
-        );
-        if (
-          !isHistoryDisabledByEnv() &&
-          Object.prototype.hasOwnProperty.call(b, "input_text") &&
-          Object.prototype.hasOwnProperty.call(b, "output_text")
-        ) {
-          insertContent.run(
-            info.lastInsertRowid,
-            b.input_text != null ? String(b.input_text) : "",
-            b.output_text != null ? String(b.output_text) : "",
-          );
-        }
-      });
-      runLog();
-      res.json({ success: true });
-    } catch (err) {
-      log.error("[API] POST /api/calls - Error: " + err.message, { stack: err.stack });
-      res.status(500).json({ error: err.message });
-    }
-  });
 
   router.get("/calls/total-cost", (req, res) => {
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
     try {
-      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, getUsernameForCallsQuery(req));
+      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, ownershipScope(db, req));
       const sqlStr = where ? "SELECT COALESCE(SUM(cost), 0) AS total_cost FROM api_calls" + where : sql.GET_TOTAL_COST;
       const row = where ? db.prepare(sqlStr).get(...params) : db.prepare(sqlStr).get();
       const total_cost = row?.total_cost ?? 0;
@@ -119,7 +61,7 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
     try {
-      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, getUsernameForCallsQuery(req));
+      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, ownershipScope(db, req));
       const rows = db.prepare(replaceWhere(sql.GET_SUMMARY_BY_FUNCTION, where)).all(...params);
       const totalCalls = rows.reduce((s, r) => s + r.calls, 0);
       const totalCost = rows.reduce((s, r) => s + (r.cost || 0), 0);
@@ -131,8 +73,8 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     }
   });
 
-  function fullWhereForType(type, from, to, username) {
-    const { where, params } = buildWhereFromTo(from, to, username);
+  function fullWhereForType(type, from, to, scope) {
+    const { where, params } = buildWhereFromTo(from, to, scope);
     const andPart = where ? where.replace(" WHERE ", "") : "";
     return { where: " WHERE type = '" + type + "'" + (andPart ? " AND " + andPart : ""), params };
   }
@@ -141,7 +83,7 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
     try {
-      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, getUsernameForCallsQuery(req));
+      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, ownershipScope(db, req));
       const rows = db.prepare(replaceWhere(sql.GET_SUMMARY_BY_MODEL, where)).all(...params);
       let weightedTpsNum = 0;
       let weightedTpsDenom = 0;
@@ -189,7 +131,7 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
     try {
-      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, getUsernameForCallsQuery(req));
+      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, ownershipScope(db, req));
       const rows = db.prepare(replaceWhere(sql.GET_SUMMARY_BY_DAY, where)).all(...params);
       res.json({ rows });
     } catch (err) {
@@ -202,7 +144,7 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
     try {
-      const { where, params } = fullWhereForType("translate", req.query.from, req.query.to, getUsernameForCallsQuery(req));
+      const { where, params } = fullWhereForType("translate", req.query.from, req.query.to, ownershipScope(db, req));
       const rows = db.prepare(replaceWhere(sql.GET_SUMMARY_BY_TARGET_LANG, where)).all(...params);
       res.json({ rows });
     } catch (err) {
@@ -215,7 +157,7 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
     try {
-      const { where, params } = fullWhereForType("rewrite", req.query.from, req.query.to, getUsernameForCallsQuery(req));
+      const { where, params } = fullWhereForType("rewrite", req.query.from, req.query.to, ownershipScope(db, req));
       const rows = db.prepare(replaceWhere(sql.GET_SUMMARY_BY_REWRITE_MODE, where)).all(...params);
       res.json({ rows });
     } catch (err) {
@@ -228,7 +170,7 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
     try {
-      const { where, params } = fullWhereForType("transform", req.query.from, req.query.to, getUsernameForCallsQuery(req));
+      const { where, params } = fullWhereForType("transform", req.query.from, req.query.to, ownershipScope(db, req));
       const rows = db.prepare(replaceWhere(sql.GET_SUMMARY_BY_TRANSFORM_PROMPT, where)).all(...params);
       res.json({ rows });
     } catch (err) {
@@ -244,7 +186,7 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
     try {
-      const { whereClause, params } = buildExecutionHistoryWhere(req.query.from, req.query.to, getUsernameForHistoryQuery(req), "a");
+      const { whereClause, params } = buildExecutionHistoryWhere(req.query.from, req.query.to, historyScope(req), "a");
       const base = replaceWhere(sql.GET_EXECUTION_HISTORY, whereClause);
       const rawLim = req.query.limit != null ? parseInt(req.query.limit, 10) : NaN;
       const lim =
@@ -262,7 +204,7 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
     try {
-      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, getUsernameForCallsQuery(req));
+      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, ownershipScope(db, req));
       const page = Math.max(1, parseInt(req.query.page, 10) || 1);
       const pageSize = Math.min(200, Math.max(1, parseInt(req.query.pageSize, 10) || 50));
       const sortKey = req.query.sort != null ? String(req.query.sort) : "id";
@@ -281,7 +223,7 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
     try {
-      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, getUsernameForCallsQuery(req));
+      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, ownershipScope(db, req));
       const limit = Math.min(10000, Math.max(1, parseInt(req.query.limit, 10) || 10000));
       const stmt = db.prepare(replaceWhere(sql.GET_ALL_CALLS_EXPORT, where));
       const rows = stmt.all(...params).slice(0, limit);
@@ -296,7 +238,7 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
     try {
-      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, getUsernameForCallsQuery(req));
+      const { where, params } = buildWhereFromTo(req.query.from, req.query.to, ownershipScope(db, req));
       const page = Math.max(1, parseInt(req.query.page, 10) || 1);
       const pageSize = Math.min(200, Math.max(1, parseInt(req.query.pageSize, 10) || 50));
       const total = db.prepare(replaceWhere(sql.COUNT_DISTINCT_DAYS, where)).get(...params)?.total ?? 0;
@@ -309,7 +251,19 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     }
   });
 
-  router.post("/calls/delete-by-model", (req, res) => {
+  /**
+   * Destructive routes. Self-service routes act only on the caller's user_id; request bodies and query strings
+   * cannot widen the scope. Global deletes live under /api/admin and require the admin role.
+   */
+
+  /** Optional "delete older than" cutoff. Query values that are not plain strings are ignored. */
+  function cutoffFromQuery(query) {
+    const from = typeof query.from === "string" && query.from ? query.from : null;
+    const to = typeof query.to === "string" && query.to ? query.to : null;
+    return from || to;
+  }
+
+  router.post("/calls/delete-by-model", requireUser, (req, res) => {
     setSessionRefreshCookie(req, res);
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
@@ -319,7 +273,7 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
       return res.status(400).json({ error: "Model name is required" });
     }
     try {
-      const result = db.prepare(sql.DELETE_API_CALLS_BY_MODEL).run(model);
+      const result = db.prepare(sql.DELETE_API_CALLS_BY_MODEL_FOR_USER).run(req.authSession.userId, model);
       res.json({ success: true, deleted: result.changes });
     } catch (err) {
       log.error("[API] POST /api/calls/delete-by-model - Error: " + err.message, { stack: err.stack });
@@ -327,17 +281,18 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     }
   });
 
-  router.delete("/calls", (req, res) => {
+  /** Self-service: deletes the caller's usage rows (and their content via cascade), optionally older than a cutoff. */
+  router.delete("/calls", requireUser, (req, res) => {
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
-    const from = req.query.from || null;
-    const to = req.query.to || null;
+    const cutoff = cutoffFromQuery(req.query);
+    const userId = req.authSession.userId;
     try {
       const run = () => {
-        if (!from && !to) {
-          db.prepare(sql.DELETE_API_CALLS).run();
+        if (!cutoff) {
+          db.prepare(sql.DELETE_API_CALLS_FOR_USER).run(userId);
         } else {
-          db.prepare(sql.DELETE_API_CALLS_BEFORE).run(from || to);
+          db.prepare(sql.DELETE_API_CALLS_BEFORE_FOR_USER).run(userId, cutoff);
         }
       };
       db.transaction(run)();
@@ -348,24 +303,64 @@ module.exports = function createCallsRouter(getDb, setSessionRefreshCookie, log)
     }
   });
 
-  router.delete("/calls/history", (req, res) => {
+  /** Self-service: removes the caller's execution-history text. Usage metrics are kept. Used when history is disabled. */
+  router.delete("/calls/history", requireUser, (req, res) => {
     setSessionRefreshCookie(req, res);
     if (isHistoryDisabledByEnv()) {
       return res.status(403).json({ error: "Execution history is disabled by the server administrator." });
     }
     const db = getDb();
     if (!db) return res.status(503).json({ error: "Database unavailable" });
-    const from = req.query.from || null;
-    const to = req.query.to || null;
+    const cutoff = cutoffFromQuery(req.query);
+    const userId = req.authSession.userId;
     try {
-      if (!from && !to) {
-        db.prepare(sql.DELETE_ACTION_CONTENT_ALL).run();
+      if (!cutoff) {
+        db.prepare(sql.DELETE_ACTION_CONTENT_FOR_USER).run(userId);
       } else {
-        db.prepare(sql.DELETE_ACTION_CONTENT_BEFORE).run(from || to);
+        db.prepare(sql.DELETE_ACTION_CONTENT_BEFORE_FOR_USER).run(userId, cutoff);
       }
       res.json({ success: true });
     } catch (err) {
       log.error("[API] DELETE /api/calls/history - Error: " + err.message, { stack: err.stack });
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  /** Admin only: deletes usage rows for every account. Distinct path from the self-service DELETE /api/calls. */
+  router.delete("/admin/calls", requireAdmin, (req, res) => {
+    const db = getDb();
+    if (!db) return res.status(503).json({ error: "Database unavailable" });
+    const cutoff = cutoffFromQuery(req.query);
+    try {
+      const run = () => {
+        if (!cutoff) {
+          db.prepare(sql.DELETE_API_CALLS).run();
+        } else {
+          db.prepare(sql.DELETE_API_CALLS_BEFORE).run(cutoff);
+        }
+      };
+      db.transaction(run)();
+      res.json({ success: true });
+    } catch (err) {
+      log.error("[API] DELETE /api/admin/calls - Error: " + err.message, { stack: err.stack });
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  /** Admin only: deletes execution-history text for every account. */
+  router.delete("/admin/calls/history", requireAdmin, (req, res) => {
+    const db = getDb();
+    if (!db) return res.status(503).json({ error: "Database unavailable" });
+    const cutoff = cutoffFromQuery(req.query);
+    try {
+      if (!cutoff) {
+        db.prepare(sql.DELETE_ACTION_CONTENT_ALL).run();
+      } else {
+        db.prepare(sql.DELETE_ACTION_CONTENT_BEFORE).run(cutoff);
+      }
+      res.json({ success: true });
+    } catch (err) {
+      log.error("[API] DELETE /api/admin/calls/history - Error: " + err.message, { stack: err.stack });
       res.status(500).json({ error: err.message });
     }
   });

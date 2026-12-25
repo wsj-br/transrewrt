@@ -3,7 +3,18 @@ import * as sessionExpiredHandler from "../utils/misc/sessionExpiredHandler";
 import prompts from "../../config-defaults/prompts.json";
 import { streamChoiceToString } from "../../shared/llm/streamDeltaContent.js";
 import { stripPromptWrapperTags } from "../../shared/llm/stripPromptWrapperTags.js";
+import { buildTranslatePrompt } from "../../shared/llm/translatePrompt.js";
+import type { TranslateRequest } from "../types/processingRequests";
 import webAPI from "../utils/api/webApiClient";
+import configManager from "../utils/config/configManager";
+
+/** Display metadata the server stores on a call record. Never includes cost or token counts. */
+type CallMeta = {
+  sourceLang?: string | null;
+  targetLang?: string | null;
+  rewriteMode?: string | null;
+  transformPrompt?: string | null;
+};
 
 /** Operation types that return plain text (not JSON) and may echo prompt wrapper tags. */
 const PLAIN_TEXT_LLM_TYPES = new Set([
@@ -31,34 +42,6 @@ function resolvePrompt(value) {
 /** True only for an explicit user abort (AbortSignal), not network failures ("Failed to fetch"). */
 function isAbortError(error) {
   return Boolean(error && error.name === "AbortError");
-}
-
-function buildTranslatePrompt(sourceLang, targetLang, promptHint = null, glossaryTerms = []) {
-  const config = prompts.translate;
-  const shared = prompts.shared.translate;
-  const taskLines = [config.firstBullet];
-  if (sourceLang && sourceLang !== "Detect Language" && config.withSourceLanguageLine) {
-    taskLines.push(config.withSourceLanguageLine);
-  }
-  const lines = [
-    config.role,
-    "",
-    "Your task:",
-    ...taskLines,
-    ...shared.task,
-    ...shared.footer,
-  ];
-  let prompt = resolvePrompt(lines)
-    .replace(/\{\{sourceLang\}\}/g, sourceLang || "")
-    .replace(/\{\{targetLang\}\}/g, targetLang || "");
-  if (Array.isArray(glossaryTerms) && glossaryTerms.length > 0) {
-    const termLines = glossaryTerms.map((t) => `- ${t.source_text} → ${t.target_text}`).join("\n");
-    prompt = `${prompt}\n\nGlossary — use these exact term mappings when they appear:\n${termLines}`;
-  }
-  if (promptHint && String(promptHint).trim()) {
-    return `${prompt}\n\n[Preset instruction: ${String(promptHint).trim()}]`;
-  }
-  return prompt;
 }
 
 function buildAlternativeTranslatePrompt(sourceLang, targetLang) {
@@ -207,7 +190,6 @@ function buildTransformSystemPrompt(promptConfig, statedFromLang = null, promptH
 
 const BASE_PATH = getBasePath();
 
-const OPENROUTER_API_BASE = "https://openrouter.ai/api/v1";
 
 // API service: Electron uses main-process LLM IPC; web uses authenticated /api/llm/* routes.
 class APIService {
@@ -219,65 +201,6 @@ class APIService {
 
   setBaseUrl(_url) {
     /* Legacy no-op; model routing is namespaced per provider. */
-  }
-
-  /**
-   * @param {string} modelId - Canonical model id (used to gate OpenRouter-only endpoints).
-   */
-  async getGenerationUsage(generationId, maxRetries = 5, modelId = "") {
-    if (!generationId) return null;
-    if (modelId && !String(modelId).startsWith("openrouter/")) return null;
-
-    for (let attempt = 0; attempt < maxRetries; attempt++) {
-      try {
-        let url;
-        const opts: RequestInit = { headers: { "Content-Type": "application/json" } };
-        if (this._isWebMode) {
-          url = `${BASE_PATH}/api/llm/generation?id=${encodeURIComponent(generationId)}`;
-          opts.credentials = "include";
-        } else {
-          const secrets = (await window.electronAPI.getSecretsForRequest()) as {
-            openrouter_api_key?: string;
-          };
-          const key = (secrets?.openrouter_api_key || "").trim();
-          if (!key) return null;
-          url = `${OPENROUTER_API_BASE}/generation?id=${encodeURIComponent(generationId)}`;
-          opts.headers = {
-            ...opts.headers,
-            Authorization: `Bearer ${key}`,
-            "HTTP-Referer": "https://github.com/wsj-br/transrewrt",
-            "X-Title": "Transrewrt",
-          };
-        }
-        const response = await fetch(url, opts);
-        if (response.status === 401) {
-          if (this._isWebMode) sessionExpiredHandler.onSessionExpired();
-          return null;
-        }
-        if (response.status === 404 && attempt < maxRetries - 1) {
-          await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
-          continue;
-        }
-        if (!response.ok) return null;
-        const json = await response.json();
-        const data = json.data;
-        if (!data) return null;
-        return {
-          cost: data.total_cost ?? 0,
-          prompt_tokens: data.tokens_prompt ?? 0,
-          completion_tokens: data.tokens_completion ?? 0,
-          total_tokens: (data.tokens_prompt ?? 0) + (data.tokens_completion ?? 0),
-        };
-      } catch (err) {
-        if (attempt < maxRetries - 1) {
-          await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
-        } else {
-          console.warn("Failed to fetch generation usage:", err);
-          return null;
-        }
-      }
-    }
-    return null;
   }
 
   writeDebugFile(filename, data) {
@@ -318,10 +241,11 @@ class APIService {
   }
 
   /**
-   * Shared streaming chat completion (translate and rewrite).
+   * Shared streaming chat completion. The server records the call (usage, cost, status, history text);
+   * the renderer sends only the operation label and display metadata, never cost or token counts.
    * @private
    */
-  async _streamChatCompletion(systemPrompt, userText, model, temperature, signal, type, extraMetadata = {}) {
+  async _streamChatCompletion(systemPrompt, userText, model, temperature, signal, type, meta: CallMeta = {}) {
     const messages = [
       { role: "system", content: systemPrompt },
       { role: "user", content: userText },
@@ -330,6 +254,12 @@ class APIService {
       canonicalModelId: model,
       messages,
       temperature,
+      operation: type,
+      keepHistory: configManager.get("keep_execution_history") !== false,
+      sourceLang: meta.sourceLang ?? null,
+      targetLang: meta.targetLang ?? null,
+      rewriteMode: meta.rewriteMode ?? null,
+      transformPrompt: meta.transformPrompt ?? null,
     };
     const request_bytes = new TextEncoder().encode(JSON.stringify(payloadObj)).length;
     const startTime = Date.now();
@@ -348,9 +278,7 @@ class APIService {
       try {
         const { content, usage } = (await window.electronAPI.llmStream({
           requestId,
-          canonicalModelId: model,
-          messages,
-          temperature,
+          ...payloadObj,
         })) as { content?: string; usage?: Record<string, unknown> };
         const duration_ms = Date.now() - startTime;
         const result = {
@@ -362,7 +290,7 @@ class APIService {
           response_bytes: 0,
           duration_ms,
         };
-        this.writeLastApiResult({ type, model, usage, cancelled: false, raw: [], ...extraMetadata });
+        this.writeLastApiResult({ type, model, usage, cancelled: false, raw: [] });
         return result;
       } catch (error) {
         if (isAbortError(error) || error?.name === "AbortError") {
@@ -375,7 +303,7 @@ class APIService {
             response_bytes: 0,
             duration_ms: Date.now() - startTime,
           };
-          this.writeLastApiResult({ type, model, usage: null, cancelled: true, raw: [], ...extraMetadata });
+          this.writeLastApiResult({ type, model, usage: null, cancelled: true, raw: [] });
           return result;
         }
         throw error;
@@ -405,7 +333,6 @@ class APIService {
     const decoder = new TextDecoder();
     let content = "";
     let usage = null;
-    let generationId = null;
     const rawChunks = [];
     let aborted = false;
     let response_bytes = 0;
@@ -420,7 +347,6 @@ class APIService {
         const dataStr = trimmed.replace(/^data: /, "");
         const data = JSON.parse(dataStr);
         rawChunks.push(data);
-        if (data.id && !generationId) generationId = data.id;
         const deltaPiece = streamChoiceToString(data.choices?.[0]);
         if (deltaPiece) content += deltaPiece;
         if (data.usage) usage = data.usage;
@@ -481,8 +407,6 @@ class APIService {
       }
     } catch (error) {
       if (error.name === "AbortError") {
-        const id = generationId || rawChunks.find((c) => c?.id)?.id;
-        if (!usage && id) usage = await this.getGenerationUsage(id, 5, model);
         const result = {
           content: cleanPlainTextLlmContent(content, type),
           usage,
@@ -492,14 +416,12 @@ class APIService {
           response_bytes,
           duration_ms: Date.now() - startTime,
         };
-        this.writeLastApiResult({ type, model, usage, cancelled: true, raw: rawChunks, ...extraMetadata });
+        this.writeLastApiResult({ type, model, usage, cancelled: true, raw: rawChunks });
         return result;
       }
       throw error;
     }
 
-    const idForUsage = generationId || rawChunks.find((c) => c?.id)?.id;
-    if (!usage && idForUsage) usage = await this.getGenerationUsage(idForUsage, 5, model);
     if (streamError && !content) throw streamError;
     const duration_ms = Date.now() - startTime;
     const result = {
@@ -511,22 +433,33 @@ class APIService {
       response_bytes,
       duration_ms,
     };
-    this.writeLastApiResult({ type, model, usage, cancelled: aborted, raw: rawChunks, ...extraMetadata });
+    this.writeLastApiResult({ type, model, usage, cancelled: aborted, raw: rawChunks });
     return result;
   }
 
   /**
-   * Translate text from source language to target language
-   * @param {string} text - Text to translate
-   * @param {string} targetLang - Target language
-   * @param {string} model - Model to use for translation
-   * @param {string} sourceLang - Source language (optional)
+   * Translate text from source language to target language.
+   * The glossary and preset hint are read from the request, so a fallback attempt built from the same request keeps them.
+   * @param {TranslateRequest} request - Text, languages, model, signal, glossary terms, and preset hint
    * @returns {Promise<Object>} Translation result with content and usage
    */
-  async translate(text, targetLang, model, sourceLang = null, signal = null, promptHint = null, glossaryTerms = []) {
+  async translate(request: TranslateRequest) {
     try {
-      const systemPrompt = buildTranslatePrompt(sourceLang, targetLang, promptHint, glossaryTerms);
-      return await this._streamChatCompletion(systemPrompt, `<translate>${text}</translate>`, model, 0.3, signal, "translate", {});
+      const systemPrompt = buildTranslatePrompt({
+        sourceLang: request.sourceLang ?? null,
+        targetLang: request.targetLang,
+        promptHint: request.promptHint ?? null,
+        glossaryTerms: request.glossaryTerms ?? [],
+      });
+      return await this._streamChatCompletion(
+        systemPrompt,
+        `<translate>${request.text}</translate>`,
+        request.model,
+        0.3,
+        request.signal ?? null,
+        "translate",
+        { sourceLang: request.sourceLang ?? null, targetLang: request.targetLang },
+      );
     } catch (error) {
       if (isAbortError(error)) {
         return { cancelled: true, content: "", usage: null };
@@ -568,7 +501,7 @@ class APIService {
         0.6,
         signal,
         "translate_alternative",
-        {},
+        { sourceLang, targetLang },
       );
     } catch (error) {
       if (isAbortError(error)) {
@@ -614,7 +547,7 @@ class APIService {
         0.5,
         signal,
         "translate_word_alternatives",
-        {},
+        { sourceLang, targetLang },
       );
       if (result.cancelled) {
         return { cancelled: true, alternatives: [], usage: result.usage };
@@ -664,7 +597,7 @@ Respond with ONLY the JSON object. No other text.`;
         0.3,
         signal,
         "translate-prompt",
-        {}
+        { targetLang },
       );
       const raw = (result.content || "").trim().replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
       let parsed;
@@ -809,7 +742,7 @@ Respond with ONLY the JSON object. No other text.`;
         modeConfig.temperature,
         signal,
         "rewrite",
-        { mode, source_lang: sourceLang || null },
+        { rewriteMode: mode, sourceLang: sourceLang || null },
       );
     } catch (error) {
       if (isAbortError(error)) {
@@ -869,7 +802,7 @@ Respond with ONLY the JSON object. No other text.`;
         0.6,
         signal,
         "rewrite_alternative",
-        { mode },
+        { rewriteMode: mode, sourceLang },
       );
     } catch (error) {
       if (isAbortError(error)) {
@@ -919,7 +852,7 @@ Respond with ONLY the JSON object. No other text.`;
         0.5,
         signal,
         "rewrite_word_alternatives",
-        {},
+        { sourceLang },
       );
       if (result.cancelled) {
         return { cancelled: true, alternatives: [], usage: result.usage };
@@ -969,7 +902,7 @@ Respond with ONLY the JSON object. No other text.`;
         temperature,
         signal,
         "transform",
-        { transform_prompt: promptConfig.name ?? null, stated_from_lang: statedFromLang || null },
+        { transformPrompt: promptConfig.name ?? null, sourceLang: statedFromLang || null },
       );
     } catch (error) {
       if (isAbortError(error)) {
@@ -1010,7 +943,7 @@ Respond with ONLY the JSON object. No other text.`;
         models = data.data || [];
       }
 
-      this.writeDebugFile("models_api_raw.json", { data: models });
+      this.writeDebugFile("models_api_raw", { data: models });
 
       const validModels = models.filter((model) => {
         if (!model.id || typeof model.id !== "string" || !model.id.trim()) {
@@ -1030,11 +963,11 @@ Respond with ONLY the JSON object. No other text.`;
         return true;
       });
 
-      this.writeDebugFile("models_valid.json", validModels);
+      this.writeDebugFile("models_valid", validModels);
       return validModels;
     } catch (error) {
       console.error("Error fetching models:", error?.name, error?.message || error);
-      this.writeDebugFile("models_api_error.json", {
+      this.writeDebugFile("models_api_error", {
         name: error?.name,
         message: error?.message,
         stack: error?.stack,

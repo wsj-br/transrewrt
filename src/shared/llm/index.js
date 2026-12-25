@@ -16,6 +16,17 @@ const {
 const { stripRedundantModelsPathSegment } = require("../presetModelIdUtils.js");
 const modelsDevPricing = require("./modelsDevPricing");
 const {
+  PROVIDER_CHECK_TIMEOUT_MS,
+  CATALOG_TIMEOUT_MS,
+  GENERATION_LOOKUP_TIMEOUT_MS,
+  fetchWithTimeout,
+} = require("./deadlines");
+const {
+  resolveOpenRouterCost,
+  hasStreamCost,
+  lookupGenerationWithRetry,
+} = require("./costResolution");
+const {
   isChatCatalogModel,
   collapseAliasedModelRows,
 } = require("./collapseAliasedModels");
@@ -369,7 +380,7 @@ async function testProviderAuth(provider, value, extras = {}) {
     providerDisplayName(normalizedProvider, extras.keysMap);
 
   try {
-    const response = await fetch(req.url, req.options);
+    const response = await fetchWithTimeout(req.url, req.options, PROVIDER_CHECK_TIMEOUT_MS);
     if (response.ok) {
       const successI18n =
         normalizedProvider === "local"
@@ -580,9 +591,11 @@ async function fetchModelsForEngine(engine, keysMap) {
   const baseURL = providerBaseUrl(engine, keysMap);
   if (!baseURL) return [];
   const apiKey = providerApiKey(engine, keysMap);
-  const res = await fetch(`${baseURL}/models`, {
-    headers: modelsListAuthHeaders(engine, apiKey),
-  });
+  const res = await fetchWithTimeout(
+    `${baseURL}/models`,
+    { headers: modelsListAuthHeaders(engine, apiKey) },
+    CATALOG_TIMEOUT_MS,
+  );
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
@@ -762,30 +775,49 @@ async function ensureCatalogForEngine(engine, keysMap) {
 }
 
 /**
+ * Look up one OpenRouter generation, keeping the HTTP status so callers can tell "not indexed yet" (404) from
+ * "bad key" (401) and retry only where a retry can help.
+ * @param {string} openrouterApiKey
+ * @param {string} generationId
+ * @returns {Promise<{ status: number, usage: object | null }>} status 0 means the lookup was not attempted
+ */
+async function fetchOpenRouterGenerationUsageWithStatus(openrouterApiKey, generationId) {
+  const key = (openrouterApiKey || "").trim();
+  if (!key || !generationId) return { status: 0, usage: null };
+  const url = `${OPENROUTER_BASE}/generation?id=${encodeURIComponent(generationId)}`;
+  const res = await fetchWithTimeout(
+    url,
+    {
+      headers: {
+        Authorization: `Bearer ${key}`,
+        "HTTP-Referer": ATTRIBUTION_REFERER,
+        "X-Title": ATTRIBUTION_TITLE,
+      },
+    },
+    GENERATION_LOOKUP_TIMEOUT_MS,
+  );
+  if (!res.ok) return { status: res.status, usage: null };
+  const json = await res.json().catch(() => ({}));
+  const data = json.data;
+  if (!data) return { status: res.status, usage: null };
+  return {
+    status: res.status,
+    usage: {
+      cost: data.total_cost ?? 0,
+      prompt_tokens: data.tokens_prompt ?? 0,
+      completion_tokens: data.tokens_completion ?? 0,
+      total_tokens: (data.tokens_prompt ?? 0) + (data.tokens_completion ?? 0),
+    },
+  };
+}
+
+/**
  * @param {string} openrouterApiKey
  * @param {string} generationId
  */
 async function fetchOpenRouterGenerationUsage(openrouterApiKey, generationId) {
-  const key = (openrouterApiKey || "").trim();
-  if (!key || !generationId) return null;
-  const url = `${OPENROUTER_BASE}/generation?id=${encodeURIComponent(generationId)}`;
-  const res = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${key}`,
-      "HTTP-Referer": ATTRIBUTION_REFERER,
-      "X-Title": ATTRIBUTION_TITLE,
-    },
-  });
-  if (!res.ok) return null;
-  const json = await res.json().catch(() => ({}));
-  const data = json.data;
-  if (!data) return null;
-  return {
-    cost: data.total_cost ?? 0,
-    prompt_tokens: data.tokens_prompt ?? 0,
-    completion_tokens: data.tokens_completion ?? 0,
-    total_tokens: (data.tokens_prompt ?? 0) + (data.tokens_completion ?? 0),
-  };
+  const { usage } = await fetchOpenRouterGenerationUsageWithStatus(openrouterApiKey, generationId);
+  return usage;
 }
 
 /**
@@ -874,7 +906,7 @@ const xaiMetadataExtractor = {
  * @param {string} engine
  * @param {Record<string, string>} keysMap
  */
-function buildSdkProvider(engine, keysMap) {
+function buildSdkProvider(engine, keysMap, fetchImpl = null) {
   const baseURL = providerBaseUrl(engine, keysMap);
   if (!baseURL) {
     throw new Error(`No base URL configured for provider "${engine}"`);
@@ -898,6 +930,7 @@ function buildSdkProvider(engine, keysMap) {
     includeUsage: true,
   };
   if (apiKey) settings.apiKey = apiKey;
+  if (fetchImpl) settings.fetch = fetchImpl;
   if (Object.keys(headers).length > 0) settings.headers = headers;
   if (isOpenRouter) {
     settings.transformRequestBody = (args) => ({
@@ -1016,9 +1049,12 @@ function silenceStreamResultSideEffects(result) {
  *
  * @param {string} canonicalModelId
  * @param {Array<{role: string, content: string}>} messages
- * @param {{ temperature?: number, signal?: AbortSignal, keysMap: Record<string,string> }} opts
+ * `opts.deadline` (from `createStreamDeadline`) bounds the provider call. A fired deadline throws a
+ * DeadlineError. A user abort resolves with `aborted: true` and no usage.
+ *
+ * @param {{ temperature?: number, signal?: AbortSignal, keysMap: Record<string,string>, deadline?: object }} opts
  * @param {{ onSseLine?: (line: string) => void, onText?: (text: string) => void }} [handlers]
- * @returns {Promise<{ usage: object }>}
+ * @returns {Promise<{ usage: object|null, aborted: boolean, generationId: string|null }>}
  */
 async function streamCompletion(canonicalModelId, messages, opts, handlers = {}) {
   const keysMap = opts.keysMap;
@@ -1040,7 +1076,8 @@ async function streamCompletion(canonicalModelId, messages, opts, handlers = {})
     throw new Error(`No API key or URL configured for provider "${engine}"`);
   }
 
-  const provider = buildSdkProvider(engine, keysMap);
+  const deadline = opts.deadline || null;
+  const provider = buildSdkProvider(engine, keysMap, deadline ? deadline.fetch : null);
 
   const systemText = messages
     .filter((m) => m.role === "system")
@@ -1069,6 +1106,7 @@ async function streamCompletion(canonicalModelId, messages, opts, handlers = {})
       for await (const piece of result.textStream) {
         if (!piece) continue;
         emittedText = true;
+        if (deadline) deadline.touch();
         if (onText) onText(piece);
         if (onSseLine) {
           onSseLine(
@@ -1081,6 +1119,11 @@ async function streamCompletion(canonicalModelId, messages, opts, handlers = {})
       }
     } catch (e) {
       silenceStreamResultSideEffects(result);
+      // A fired deadline is a provider failure (504), not a client abort, so check it first.
+      const deadlineError = deadline?.expiredError?.() ?? null;
+      if (deadlineError) {
+        throw deadlineError;
+      }
       if (signal?.aborted || isAbortError(e)) {
         aborted = true;
       } else if (
@@ -1133,6 +1176,11 @@ async function streamCompletion(canonicalModelId, messages, opts, handlers = {})
 
   const { sdkUsage, providerMetadata, generationId } = run;
 
+  // The client aborted: the provider's final usage was never read, so no usage is reported.
+  if (run.aborted) {
+    return { usage: null, aborted: true, generationId: null };
+  }
+
   const accumulated = {
     prompt_tokens: sdkUsage?.inputTokens ?? 0,
     completion_tokens: sdkUsage?.outputTokens ?? 0,
@@ -1141,19 +1189,20 @@ async function streamCompletion(canonicalModelId, messages, opts, handlers = {})
   let usage;
   if (engine === "openrouter") {
     const metaCost = providerMetadata?.[OPENROUTER_PROVIDER_KEY]?.cost;
-    let cost = typeof metaCost === "number" ? metaCost : null;
-    if ((cost == null || cost === 0) && generationId) {
-      const gen = await fetchOpenRouterGenerationUsage(
-        (keysMap.openrouter_api_key || "").trim(),
+    let generationUsage = null;
+    if (!hasStreamCost(metaCost) && generationId) {
+      const openrouterKey = (keysMap.openrouter_api_key || "").trim();
+      generationUsage = await lookupGenerationWithRetry(
+        (id) => fetchOpenRouterGenerationUsage(openrouterKey, id),
         generationId,
       );
-      if (gen) {
-        accumulated.prompt_tokens = gen.prompt_tokens;
-        accumulated.completion_tokens = gen.completion_tokens;
-        cost = gen.cost;
-      }
     }
-    usage = normalizeUsage(accumulated, cost ?? 0, true);
+    if (generationUsage) {
+      accumulated.prompt_tokens = generationUsage.prompt_tokens;
+      accumulated.completion_tokens = generationUsage.completion_tokens;
+    }
+    const resolved = resolveOpenRouterCost({ metaCost, generationUsage });
+    usage = normalizeUsage(accumulated, resolved.cost, resolved.costKnown);
   } else if (engine === "xai") {
     const metaCost = providerMetadata?.[XAI_PROVIDER_KEY]?.cost;
     if (typeof metaCost === "number" && Number.isFinite(metaCost)) {
@@ -1166,10 +1215,10 @@ async function streamCompletion(canonicalModelId, messages, opts, handlers = {})
   }
 
   if (onSseLine) {
-    onSseLine(`data: ${JSON.stringify({ usage })}`);
+    onSseLine(`data: ${JSON.stringify({ usage, generation_id: generationId ?? null })}`);
     onSseLine("data: [DONE]");
   }
-  return { usage };
+  return { usage, aborted: false, generationId: generationId ?? null };
 }
 
 module.exports = {
@@ -1199,6 +1248,7 @@ module.exports = {
   ensureCatalogForEngine,
   streamCompletion,
   fetchOpenRouterGenerationUsage,
+  fetchOpenRouterGenerationUsageWithStatus,
   catalogByEngine,
   estimateCostDollars,
   OPENROUTER_BASE,

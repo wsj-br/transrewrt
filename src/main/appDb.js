@@ -16,8 +16,10 @@ const {
   replaceWhere,
   prepareGetAllCallsSql,
 } = require("../shared/db/appSchema.js");
+const { importCustomPrompts } = require("../shared/db/customPromptsImport.js");
 const { isHistoryDisabledByEnv } = require("../shared/historyEnv.js");
 const { preferSpecificGlossaryTerms } = require("../shared/glossary.js");
+const { recoverInterruptedLlmCalls } = require("../shared/llm/callRecorder.js");
 
 let db = null;
 let userDataPath = null;
@@ -90,59 +92,13 @@ function registerAppDbHandlers(ipcMain, getUserDataPath) {
     return;
   }
   const d = getDb();
+  if (d) {
+    // A crash mid-stream leaves call rows marked running. Mark them interrupted before the UI reads history.
+    recoverInterruptedLlmCalls(d);
+  }
   if (d && process.env.NODE_ENV === "development") {
     console.log("[appDb] Database ready at", path.join(userDataPath, "transrewrt.db"));
   }
-
-  ipcMain.handle("appDb:log", (_, payload) => {
-    try {
-      const d = getDb();
-      if (!d) return { success: false, total_cost: 0 };
-      const b = payload || {};
-      const insertCall = d.prepare(sql.INSERT_API_CALL);
-      const insertContent = d.prepare(sql.INSERT_ACTION_CONTENT);
-      const runLog = d.transaction(() => {
-        const info = insertCall.run(
-          b.timestamp || new Date().toISOString(),
-          b.type || "",
-          b.model ?? null,
-          b.source_lang ?? null,
-          b.target_lang ?? null,
-          b.rewrite_mode ?? null,
-          b.transform_prompt ?? null,
-          b.prompt_tokens ?? null,
-          b.completion_tokens ?? null,
-          b.duration_ms ?? null,
-          b.cost ?? null,
-          b.tps ?? null,
-          b.username ?? null,
-          b.input_chars ?? null,
-          b.input_words ?? null,
-          b.input_paragraphs ?? null,
-          b.output_chars ?? null,
-          b.output_words ?? null,
-          b.output_paragraphs ?? null,
-        );
-        if (
-          !isHistoryDisabledByEnv() &&
-          Object.prototype.hasOwnProperty.call(b, "input_text") &&
-          Object.prototype.hasOwnProperty.call(b, "output_text")
-        ) {
-          insertContent.run(
-            info.lastInsertRowid,
-            b.input_text != null ? String(b.input_text) : "",
-            b.output_text != null ? String(b.output_text) : "",
-          );
-        }
-      });
-      runLog();
-      const row = d.prepare(sql.GET_TOTAL_COST).get();
-      return { success: true, total_cost: row?.total_cost ?? 0 };
-    } catch (err) {
-      console.error("[appDb] log error:", err);
-      return { success: false, total_cost: 0 };
-    }
-  });
 
   ipcMain.handle("appDb:getTotalCost", () => {
     try {
@@ -330,7 +286,7 @@ function registerAppDbHandlers(ipcMain, getUserDataPath) {
       if (isHistoryDisabledByEnv()) return { rows: [] };
       const d = getDb();
       if (!d) return { rows: [] };
-      const { whereClause, params } = buildExecutionHistoryWhere(from, to, username, "a");
+      const { whereClause, params } = buildExecutionHistoryWhere(from, to, { username }, "a");
       const base = replaceWhere(sql.GET_EXECUTION_HISTORY, whereClause);
       const lim =
         limit != null && Number.isFinite(Number(limit)) && Number(limit) > 0
@@ -453,36 +409,7 @@ function registerAppDbHandlers(ipcMain, getUserDataPath) {
       if (!d) return { success: false, count: 0, error: "Database unavailable" };
       const list = Array.isArray(body) ? body : (body?.prompts ?? []);
       const mode = body?.mode || "merge";
-      if (mode === "replace") d.prepare(sql.CUSTOM_PROMPTS_DELETE_ALL).run();
-      const now = new Date().toISOString();
-      const insert = d.prepare(sql.CUSTOM_PROMPTS_INSERT);
-      const update = d.prepare(sql.CUSTOM_PROMPTS_UPDATE_BY_NAME);
-      let count = 0;
-      for (const p of list) {
-        if (!p?.name) continue;
-        const instructions = typeof p.instructions === "string" ? p.instructions : JSON.stringify(p.instructions || []);
-        const promptInstructions = (p.prompt_instructions != null && String(p.prompt_instructions).trim()) ? String(p.prompt_instructions).trim() : null;
-        try {
-          insert.run(
-            p.name,
-            p.role || "",
-            instructions,
-            p.output_description ?? "transformed",
-            p.temperature ?? 0.4,
-            promptTargetLanguageToDb(p.target_language),
-            promptInstructions,
-            p.created_at || now,
-            now,
-            null,
-          );
-          count++;
-        } catch (e) {
-          if (mode === "merge" && /UNIQUE constraint/.test(e.message)) {
-            update.run(p.role || "", instructions, p.output_description ?? "transformed", p.temperature ?? 0.4, promptTargetLanguageToDb(p.target_language), promptInstructions, now, p.name);
-            count++;
-          } else throw e;
-        }
-      }
+      const { count } = importCustomPrompts(d, { userId: null, prompts: list, mode });
       return { success: true, count, error: null };
     } catch (err) {
       console.error("[appDb] customPrompts:import error:", err);

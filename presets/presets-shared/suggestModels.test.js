@@ -7,7 +7,57 @@ const {
   allowsScoreReplacement,
   isFreeRoute,
   catalogRatesPerMillion,
+  ineligibleReason,
+  rankingDropReason,
 } = require("./suggestModels.js");
+
+describe("ineligibleReason and rankingDropReason", () => {
+  const standard = { profile: "quality" };
+  const free = { profile: "free" };
+
+  it("returns null for an eligible paid chat model on a non-free profile", () => {
+    assert.equal(ineligibleReason({ id: "openai/gpt-4o-mini" }, standard), null);
+  });
+
+  it("filters an expired model", () => {
+    assert.equal(
+      ineligibleReason({ id: "openai/gpt-4o-mini", expiration_date: "2000-01-01" }, standard),
+      "expired",
+    );
+  });
+
+  it("filters an embedding model as not a workflow model", () => {
+    assert.equal(ineligibleReason({ id: "openai/text-embedding-3-small" }, standard), "workflow_filtered");
+  });
+
+  it("filters a free route on a non-free profile and a paid route on the free profile", () => {
+    assert.equal(ineligibleReason({ id: "openrouter/openai/old:free" }, standard), "free_route_filtered");
+    assert.equal(ineligibleReason({ id: "openai/gpt-4o-mini" }, free), "paid_route_filtered");
+    assert.equal(ineligibleReason({ id: "openrouter/openai/old:free" }, free), null);
+  });
+
+  it("reports missing_from_catalog when no raw catalog row has the current id", () => {
+    assert.equal(rankingDropReason({ entry: null, inCatalog: false, suggestion: standard }), "missing_from_catalog");
+  });
+
+  it("reports batch_route_omitted when the raw row exists but the usable id set left it out", () => {
+    assert.equal(
+      rankingDropReason({ entry: { id: "openai/gpt-4o-mini" }, inCatalog: false, suggestion: standard }),
+      "batch_route_omitted",
+    );
+  });
+
+  it("passes through the filter reason, or not_ranked for an eligible row", () => {
+    assert.equal(
+      rankingDropReason({ entry: { id: "openrouter/openai/old:free" }, inCatalog: true, suggestion: standard }),
+      "free_route_filtered",
+    );
+    assert.equal(
+      rankingDropReason({ entry: { id: "openai/gpt-4o-mini" }, inCatalog: true, suggestion: standard }),
+      "not_ranked",
+    );
+  });
+});
 
 function bucket(score) {
   return { sum: score, n: 1 };

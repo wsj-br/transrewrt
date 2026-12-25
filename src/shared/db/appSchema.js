@@ -4,12 +4,211 @@
  * Single source of truth so schema/query changes are made in one place.
  */
 
+const SCHEMA_MIGRATIONS_TABLE = "schema_migrations";
+
 /**
- * Run CREATE TABLE for api_calls, action_content (FK to api_calls), and custom_prompts.
- * Call once after opening the DB. Enables SQLite foreign keys (required for REFERENCES / CASCADE).
+ * Ordered, versioned schema migrations. Each migration runs at most once and is recorded in
+ * `schema_migrations`. Version 1 is the historical baseline: its steps are idempotent, so databases
+ * created before versioning are brought to the baseline without data loss.
+ * Rules: append new migrations with the next integer version; never edit a released migration.
+ * `requiresForeignKeysOff` migrations rebuild tables; PRAGMA foreign_keys is a no-op inside a
+ * transaction, so the runner toggles it around the transaction and checks foreign keys afterwards.
  */
+const MIGRATIONS = [
+  {
+    version: 1,
+    name: "baseline_historical_schema",
+    up: applyBaselineSchema,
+    requiresForeignKeysOff: true,
+  },
+  {
+    version: 2,
+    name: "users_table",
+    up: createUsersTable,
+  },
+  {
+    version: 3,
+    name: "api_calls_user_id",
+    up: addApiCallsUserId,
+  },
+  {
+    version: 4,
+    name: "auth_sessions_and_preferences",
+    up: createSessionAndPreferenceTables,
+  },
+  {
+    version: 5,
+    name: "api_calls_server_recording",
+    up: addApiCallsServerRecording,
+  },
+];
+
+/**
+ * Server-recorded calls: a server request ID, a lifecycle status (running, ok, aborted, error, timeout,
+ * interrupted), and cost provenance. Rows written before this migration keep cost_known NULL, which means
+ * the client reported them and they were never verified.
+ */
+function addApiCallsServerRecording(db) {
+  const cols = new Set(db.prepare("PRAGMA table_info(api_calls)").all().map((c) => c.name));
+  const addColumn = (name, type) => {
+    if (!cols.has(name)) db.exec(`ALTER TABLE api_calls ADD COLUMN ${name} ${type}`);
+  };
+  addColumn("request_id", "TEXT");
+  addColumn("status", "TEXT");
+  addColumn("cost_known", "INTEGER");
+  addColumn("generation_id", "TEXT");
+  addColumn("error_message", "TEXT");
+  db.exec("UPDATE api_calls SET status = 'ok' WHERE status IS NULL");
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_api_calls_request_id ON api_calls (request_id) WHERE request_id IS NOT NULL");
+}
+
+/** Web login sessions and per-user preference JSON. Electron never writes these. */
+function createSessionAndPreferenceTables(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      last_ip TEXT,
+      FOREIGN KEY (user_id) REFERENCES users(id)
+    )
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions (expires_at)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_last_seen_at ON sessions (last_seen_at)");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id)");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS user_preferences (
+      user_id TEXT PRIMARY KEY,
+      data TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id)
+    )
+  `);
+}
+
+/** Web accounts. Electron never writes here; the table exists so usage rows can reference an owner. */
+function createUsersTable(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'user',
+      created_at INTEGER NOT NULL,
+      last_login INTEGER,
+      last_update INTEGER NOT NULL,
+      must_change_password INTEGER NOT NULL DEFAULT 0
+    )
+  `);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_users_username ON users (username)");
+}
+
+/**
+ * Ownership of usage rows moves from the mutable username to the immutable users.id.
+ * Backfill rule: a legacy row is assigned only when its username matches exactly one user (case-insensitive).
+ * Rows with no match stay user_id NULL and keep their username; they are quarantined (admin-visible only).
+ * Rows with no username are anonymous and also stay NULL.
+ */
+function addApiCallsUserId(db) {
+  const cols = db.prepare("PRAGMA table_info(api_calls)").all();
+  if (!cols.some((c) => c.name === "user_id")) {
+    db.exec("ALTER TABLE api_calls ADD COLUMN user_id TEXT REFERENCES users(id) ON DELETE SET NULL");
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_api_calls_user_id ON api_calls (user_id)");
+  db.exec(`
+    UPDATE api_calls SET user_id = (
+      SELECT u.id FROM users u WHERE LOWER(u.username) = LOWER(api_calls.username)
+    )
+    WHERE user_id IS NULL
+      AND username IS NOT NULL AND username <> ''
+      AND (SELECT COUNT(*) FROM users u WHERE LOWER(u.username) = LOWER(api_calls.username)) = 1
+  `);
+}
+
+function hasExistingUserTables(db) {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM sqlite_master
+       WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> ?`,
+    )
+    .get(SCHEMA_MIGRATIONS_TABLE);
+  return (row?.n ?? 0) > 0;
+}
+
+/**
+ * Copy the database to `<file>.pre-migration-<timestamp>.bak` before destructive migrations.
+ * Throws when the copy fails, so migrations never run without a recovery point.
+ */
+function backupDatabaseBeforeMigration(db, pendingVersions) {
+  const dbFile = db.name;
+  if (!dbFile || dbFile === ":memory:") return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const backupPath = `${dbFile}.pre-migration-v${pendingVersions[0]}-${stamp}.bak`;
+  db.prepare("VACUUM INTO ?").run(backupPath);
+  return backupPath;
+}
+
+function runMigration(db, migration) {
+  if (migration.requiresForeignKeysOff) db.pragma("foreign_keys = OFF");
+  try {
+    const apply = db.transaction(() => {
+      migration.up(db);
+      if (migration.requiresForeignKeysOff) {
+        const violations = db.prepare("PRAGMA foreign_key_check").all();
+        if (violations.length > 0) {
+          throw new Error(
+            `Migration ${migration.version} (${migration.name}) left ${violations.length} foreign key violation(s)`,
+          );
+        }
+      }
+      db.prepare(
+        `INSERT INTO ${SCHEMA_MIGRATIONS_TABLE} (version, name, applied_at) VALUES (?, ?, ?)`,
+      ).run(migration.version, migration.name, new Date().toISOString());
+    });
+    apply.immediate();
+  } finally {
+    if (migration.requiresForeignKeysOff) db.pragma("foreign_keys = ON");
+  }
+}
+
+/**
+ * Bring the database to the latest schema version. Safe to call on every startup.
+ * @param {import("better-sqlite3").Database} db
+ * @returns {{ applied: number[], backupPath: string|null }}
+ */
+function ensureSchemaMigrationsTable(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ${SCHEMA_MIGRATIONS_TABLE} (
+      version INTEGER PRIMARY KEY NOT NULL,
+      name TEXT NOT NULL,
+      applied_at TEXT NOT NULL
+    )
+  `);
+}
+
 function applyAppSchema(db) {
   db.exec("PRAGMA foreign_keys = ON");
+  ensureSchemaMigrationsTable(db);
+  const applied = new Set(
+    db.prepare(`SELECT version FROM ${SCHEMA_MIGRATIONS_TABLE}`).all().map((r) => r.version),
+  );
+  const pending = MIGRATIONS.filter((m) => !applied.has(m.version));
+  if (pending.length === 0) return { applied: [], backupPath: null };
+  const backupPath = hasExistingUserTables(db)
+    ? backupDatabaseBeforeMigration(
+        db,
+        pending.map((m) => m.version),
+      )
+    : null;
+  for (const migration of pending) {
+    runMigration(db, migration);
+  }
+  return { applied: pending.map((m) => m.version), backupPath };
+}
+
+/** Historical schema steps (version 1). Every step is idempotent. */
+function applyBaselineSchema(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS api_calls (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,25 +260,21 @@ function migrateActionContentForeignKey(db) {
   const fks = db.prepare("PRAGMA foreign_key_list(action_content)").all();
   if (fks.some((fk) => fk.table === "api_calls")) return;
 
-  db.exec("PRAGMA foreign_keys = OFF");
-  try {
-    db.exec("DELETE FROM action_content WHERE api_call_id NOT IN (SELECT id FROM api_calls)");
-    db.exec(`
-      CREATE TABLE action_content_new (
-        api_call_id INTEGER PRIMARY KEY NOT NULL REFERENCES api_calls(id) ON DELETE CASCADE,
-        input_text TEXT NOT NULL,
-        output_text TEXT NOT NULL
-      )
-    `);
-    db.exec(`
-      INSERT INTO action_content_new (api_call_id, input_text, output_text)
-      SELECT api_call_id, input_text, output_text FROM action_content
-    `);
-    db.exec("DROP TABLE action_content");
-    db.exec("ALTER TABLE action_content_new RENAME TO action_content");
-  } finally {
-    db.exec("PRAGMA foreign_keys = ON");
-  }
+  // Runs inside the migration transaction; the runner disables foreign_keys around it.
+  db.exec("DELETE FROM action_content WHERE api_call_id NOT IN (SELECT id FROM api_calls)");
+  db.exec(`
+    CREATE TABLE action_content_new (
+      api_call_id INTEGER PRIMARY KEY NOT NULL REFERENCES api_calls(id) ON DELETE CASCADE,
+      input_text TEXT NOT NULL,
+      output_text TEXT NOT NULL
+    )
+  `);
+  db.exec(`
+    INSERT INTO action_content_new (api_call_id, input_text, output_text)
+    SELECT api_call_id, input_text, output_text FROM action_content
+  `);
+  db.exec("DROP TABLE action_content");
+  db.exec("ALTER TABLE action_content_new RENAME TO action_content");
 }
 
 /** Migrate existing api_calls from request_bytes/response_bytes to prompt_tokens/completion_tokens (4 bytes = 1 token). */
@@ -213,12 +408,21 @@ function promptTargetLanguageToDb(value) {
 }
 
 /**
+ * Ownership filter for usage rows.
+ * - `{ userId }`: web. Matches api_calls.user_id. A null or missing id matches nothing (SQL `= NULL`), so an
+ *   unidentified caller fails closed instead of seeing every row.
+ * - `{ username }`: Electron display-name filter on the username snapshot column.
+ * - `null`: no ownership filter (single-user Electron views, or admin dashboards over all users).
+ * @typedef {{ userId?: string|null, username?: string|null }} CallScope
+ */
+
+/**
  * @param {string|null} from
  * @param {string|null} to
- * @param {string|null} username
- * @param {string|null} tableAlias - e.g. "a" for JOIN queries (a.timestamp, a.username)
+ * @param {CallScope|null} [scope]
+ * @param {string|null} [tableAlias] - e.g. "a" for JOIN queries (a.timestamp, a.user_id)
  */
-function buildWhereFromTo(from, to, username = null, tableAlias = null) {
+function buildWhereFromTo(from, to, scope = null, tableAlias = null) {
   const q = (field) => (tableAlias ? `${tableAlias}.${field}` : field);
   const parts = [];
   const params = [];
@@ -230,20 +434,25 @@ function buildWhereFromTo(from, to, username = null, tableAlias = null) {
     parts.push(`${q("timestamp")} <= ?`);
     params.push(to);
   }
-  if (username != null && username !== "") {
+  if (scope && Object.prototype.hasOwnProperty.call(scope, "userId")) {
+    parts.push(`${q("user_id")} = ?`);
+    params.push(scope.userId ?? null);
+  }
+  if (scope && scope.username != null && scope.username !== "") {
     parts.push(`${q("username")} = ?`);
-    params.push(username);
+    params.push(scope.username);
   }
   return { where: parts.length ? " WHERE " + parts.join(" AND ") : "", params };
 }
 
 /**
- * WHERE clause for GET_EXECUTION_HISTORY: same date/username filters as buildWhereFromTo, plus
+ * WHERE clause for GET_EXECUTION_HISTORY: same filters as buildWhereFromTo, plus
  * exclude cancelled/incomplete rows (no completion tokens or zero TPS).
- * @param {string|null} tableAlias - e.g. "a" for JOIN queries on api_calls
+ * @param {CallScope|null} [scope]
+ * @param {string|null} [tableAlias] - e.g. "a" for JOIN queries on api_calls
  */
-function buildExecutionHistoryWhere(from, to, username = null, tableAlias = "a") {
-  const { where, params } = buildWhereFromTo(from, to, username, tableAlias);
+function buildExecutionHistoryWhere(from, to, scope = null, tableAlias = "a") {
+  const { where, params } = buildWhereFromTo(from, to, scope, tableAlias);
   const q = (field) => `${tableAlias}.${field}`;
   const completed = `${q("completion_tokens")} IS NOT NULL AND ${q("completion_tokens")} > 0 AND ${q("tps")} IS NOT NULL AND ${q("tps")} > 0`;
   const whereClause = where ? `${where} AND ${completed}` : ` WHERE ${completed}`;
@@ -254,8 +463,9 @@ function buildExecutionHistoryWhere(from, to, username = null, tableAlias = "a")
 const WHERE_PLACEHOLDER = "__WHERE__";
 
 const sql = {
-  INSERT_API_CALL: `INSERT INTO api_calls (timestamp, type, model, source_lang, target_lang, rewrite_mode, transform_prompt, prompt_tokens, completion_tokens, duration_ms, cost, tps, username, input_chars, input_words, input_paragraphs, output_chars, output_words, output_paragraphs)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  /** Last bound value is user_id (web owner id; Electron passes null). */
+  INSERT_API_CALL: `INSERT INTO api_calls (timestamp, type, model, source_lang, target_lang, rewrite_mode, transform_prompt, prompt_tokens, completion_tokens, duration_ms, cost, tps, username, input_chars, input_words, input_paragraphs, output_chars, output_words, output_paragraphs, user_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   GET_TOTAL_COST: "SELECT COALESCE(SUM(cost), 0) AS total_cost FROM api_calls",
   GET_SUMMARY_BY_FUNCTION: `SELECT type AS function, COUNT(*) AS calls, COALESCE(SUM(cost), 0) AS cost FROM api_calls ${WHERE_PLACEHOLDER} GROUP BY type`,
   GET_SUMMARY_BY_MODEL: `SELECT model,
@@ -307,6 +517,12 @@ const sql = {
   DELETE_API_CALLS: "DELETE FROM api_calls",
   DELETE_API_CALLS_BEFORE: "DELETE FROM api_calls WHERE timestamp < ?",
   DELETE_API_CALLS_BY_MODEL: "DELETE FROM api_calls WHERE model = ?",
+  /** Self-service deletes (web): every statement takes the owner's user_id first. */
+  DELETE_API_CALLS_FOR_USER: "DELETE FROM api_calls WHERE user_id = ?",
+  DELETE_API_CALLS_BEFORE_FOR_USER: "DELETE FROM api_calls WHERE user_id = ? AND timestamp < ?",
+  DELETE_API_CALLS_BY_MODEL_FOR_USER: "DELETE FROM api_calls WHERE user_id = ? AND model = ?",
+  DELETE_ACTION_CONTENT_FOR_USER: "DELETE FROM action_content WHERE api_call_id IN (SELECT id FROM api_calls WHERE user_id = ?)",
+  DELETE_ACTION_CONTENT_BEFORE_FOR_USER: "DELETE FROM action_content WHERE api_call_id IN (SELECT id FROM api_calls WHERE user_id = ? AND timestamp < ?)",
   INSERT_ACTION_CONTENT: "INSERT INTO action_content (api_call_id, input_text, output_text) VALUES (?, ?, ?)",
   GET_EXECUTION_HISTORY: `SELECT a.id, a.timestamp, a.type, a.model, a.source_lang, a.target_lang, a.rewrite_mode, a.transform_prompt, a.prompt_tokens, a.completion_tokens, a.duration_ms, a.cost, a.tps, a.username, a.input_chars, a.input_words, a.input_paragraphs, a.output_chars, a.output_words, a.output_paragraphs, c.input_text, c.output_text
     FROM action_content c INNER JOIN api_calls a ON a.id = c.api_call_id${WHERE_PLACEHOLDER} ORDER BY a.timestamp DESC`,
@@ -325,6 +541,8 @@ const sql = {
   CUSTOM_PROMPTS_DELETE_ALL_FOR_USER: "DELETE FROM custom_prompts WHERE user_id = ?",
   CUSTOM_PROMPTS_UPDATE_BY_NAME: `UPDATE custom_prompts SET role = ?, instructions = ?, output_description = ?, temperature = ?, target_language = ?, prompt_instructions = ?, updated_at = ? WHERE name = ? AND user_id IS NULL`,
   CUSTOM_PROMPTS_UPDATE_BY_NAME_FOR_USER: `UPDATE custom_prompts SET role = ?, instructions = ?, output_description = ?, temperature = ?, target_language = ?, prompt_instructions = ?, updated_at = ? WHERE name = ? AND user_id = ?`,
+  CUSTOM_PROMPTS_FIND_ID_BY_NAME: "SELECT id FROM custom_prompts WHERE name = ? AND user_id IS NULL",
+  CUSTOM_PROMPTS_FIND_ID_BY_NAME_FOR_USER: "SELECT id FROM custom_prompts WHERE name = ? AND user_id = ?",
   /** Glossary terms — Electron uses user_id IS NULL, web uses user_id = ? */
   GLOSSARY_GET_ALL: "SELECT * FROM glossary_terms WHERE user_id IS NULL ORDER BY source_language, target_language, source_text ASC",
   GLOSSARY_GET_ALL_FOR_USER: "SELECT * FROM glossary_terms WHERE user_id = ? ORDER BY source_language, target_language, source_text ASC",
@@ -401,6 +619,11 @@ function prepareGetAllCallsSql(whereClause, sortKey, sortDir) {
 
 module.exports = {
   applyAppSchema,
+  /** Exposed for migration tests; application code should call applyAppSchema only. */
+  MIGRATIONS,
+  runMigration,
+  ensureSchemaMigrationsTable,
+  SCHEMA_MIGRATIONS_TABLE,
   promptTargetLanguageToDb,
   buildWhereFromTo,
   buildExecutionHistoryWhere,

@@ -165,13 +165,13 @@ else {
     Write-Host '❌ Error clearing docker compose cache'
 }
 
-Write-Host '🧹 Clearing docker system images/networks/volumes not used...'
-docker system prune --all --force
+Write-Host '🧹 Clearing unused docker images...'
+docker image prune --all --force
 if ($LASTEXITCODE -eq 0) {
-    Write-Host '✅ Docker system images/networks/volumes not used cleared'
+    Write-Host '✅ Unused docker images cleared'
 }
 else {
-    Write-Host '❌ Error clearing docker system images/networks/volumes'
+    Write-Host '❌ Error clearing unused docker images'
 }
 
 Write-Host '✨ Clean completed!'

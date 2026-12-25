@@ -1,6 +1,6 @@
 {
   "name": "transrewrt",
-  "version": "1.7.2",
+  "version": "1.8.0",
   "description": "Translate text between languages, rewrite text in different styles, and transform text using AI.",
   "main": "src/main/main.js",
   "scripts": {
@@ -16,7 +16,7 @@
     "start:server": "cross-env NEXT_TELEMETRY_DISABLED=1 ASTRO_TELEMETRY_DISABLED=1 node scripts/check-node-version.js",
     "start:server:rebuild": "pnpm run postinstall && pnpm run start:server",
     "serve": "pnpm run build-renderer && pnpm run start:server",
-    "test": "node --test src/shared/llm/*.test.js src/shared/modelBenchmarks/*.test.js presets/presets-check/*.test.js presets/presets-shared/*.test.js",
+    "test": "node --test src/shared/*.test.js src/shared/db/*.test.js src/shared/llm/*.test.js src/shared/modelBenchmarks/*.test.js src/shared/config/*.test.js src/shared/configBackup/*.test.js src/main/*.test.js src/main/ipc/*.test.js src/server/routes/*.test.js src/server/utils/*.test.js presets/presets-check/*.test.js presets/presets-shared/*.test.js",
     "pricing:update": "node scripts/update-models-dev-pricing.mjs",
     "lint": "eslint . && pnpm run typecheck",
     "lint:fix": "eslint . --fix",

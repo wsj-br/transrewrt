@@ -138,6 +138,46 @@ const webAPI = {
     }
   },
 
+  /** Admin: store a provider secret on the server. The value is never returned. */
+  setSecret: async (key: string, value: string): Promise<boolean> => {
+    try {
+      const res = await apiFetch(`${API_BASE}/api/config/secrets/${encodeURIComponent(key)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ value }),
+        credentials: "include",
+      });
+      if (res.status === 401) {
+        handle401();
+        return Promise.reject({ status: 401 });
+      }
+      return res.ok;
+    } catch (err) {
+      if (err && err.status === 401) throw err;
+      console.error("[WebAPI] setSecret failed:", err);
+      return false;
+    }
+  },
+
+  /** Admin: clear a provider secret on the server. */
+  clearSecret: async (key: string): Promise<boolean> => {
+    try {
+      const res = await apiFetch(`${API_BASE}/api/config/secrets/${encodeURIComponent(key)}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      if (res.status === 401) {
+        handle401();
+        return Promise.reject({ status: 401 });
+      }
+      return res.ok;
+    } catch (err) {
+      if (err && err.status === 401) throw err;
+      console.error("[WebAPI] clearSecret failed:", err);
+      return false;
+    }
+  },
+
   getFirstLoginInfo: async () => {
     try {
       const res = await apiFetch(`${API_BASE}/api/auth/first-login-info`, { credentials: "include" });
@@ -322,22 +362,6 @@ const webAPI = {
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.error || "Failed to delete user");
-    }
-  },
-
-  logApiCall: async (payload) => {
-    try {
-      const res = await apiFetch(`${API_BASE}/api/calls`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        credentials: "include",
-      });
-      if (res.status === 401) {
-        handle401();
-      }
-    } catch (err) {
-      console.warn("[WebAPI] logApiCall failed:", err);
     }
   },
 
@@ -569,6 +593,10 @@ const webAPI = {
     return data.rows ?? [];
   },
 
+  /**
+   * Deletes the signed-in user's own execution-history text (self-service, `DELETE /api/calls/history`).
+   * The server scopes this to the caller's user_id; it never removes another account's history.
+   */
   deleteExecutionHistory: async (from, to) => {
     const q = new URLSearchParams();
     if (from) q.set("from", from);
@@ -875,9 +903,11 @@ const webAPI = {
     // No-op in web mode - no IPC
   },
 
-  downloadConfigBackup: async ({ includeUsageData = false } = {}) => {
-    const q = includeUsageData ? "?includeUsageData=true" : "";
-    const res = await apiFetch(`${API_BASE}/api/config/backup${q}`, {
+  downloadConfigBackup: async ({ includeUsageData = false, passphrase = "" } = {}) => {
+    const res = await apiFetch(`${API_BASE}/api/config/backup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ includeUsageData, passphrase }),
       credentials: "include",
       cache: "no-store",
     });
@@ -893,7 +923,7 @@ const webAPI = {
       throw new Error(data.error || "Backup failed");
     }
     const blob = await res.blob();
-    const filename = `${configBackupFileStem(new Date())}.zip`;
+    const filename = `${configBackupFileStem(new Date())}.trbk`;
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -903,11 +933,12 @@ const webAPI = {
     return { ok: true, filename };
   },
 
-  restoreConfigBackup: async (file, { clearHistory = false, restoreUsageData = false } = {}) => {
+  restoreConfigBackup: async (file, { clearHistory = false, restoreUsageData = false, passphrase = "" } = {}) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("clearHistory", clearHistory ? "true" : "false");
     fd.append("restoreUsageData", restoreUsageData ? "true" : "false");
+    fd.append("passphrase", passphrase);
     const res = await apiFetch(`${API_BASE}/api/config/backup/restore`, {
       method: "POST",
       body: fd,

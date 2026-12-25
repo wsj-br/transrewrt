@@ -297,7 +297,7 @@ export function useTransformPrompts({
     setTransformTestOutput(t("Testing…"));
     const start = Date.now();
     try {
-      const result = await transform(text, promptConfig, activeModel, null, null);
+      const result = await transform({ text, promptConfig, model: activeModel, signal: null, statedFromLang: null });
       const durationSec = (Date.now() - start) / 1000;
       const totalTokens =
         (result.usage?.prompt_tokens || 0) + (result.usage?.completion_tokens || 0);

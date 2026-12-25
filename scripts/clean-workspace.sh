@@ -99,12 +99,13 @@ if docker builder prune --all --force; then
 else
     echo "❌ Error clearing docker compose cache"
 fi
-# clear docker system images/networks/volumes
-echo "🧹 Clearing docker system images/networks/volumes not used..."
-if docker system prune --all --force; then
-    echo "✅ Docker system images/networks/volumes not used cleared"
+
+# clear unused docker images (containers, networks and volumes are kept)
+echo "🧹 Clearing unused docker images..."
+if docker image prune --all --force; then
+    echo "✅ Unused docker images cleared"
 else
-    echo "❌ Error clearing docker system images/networks/volumes"
+    echo "❌ Error clearing unused docker images"
 fi
 
 echo "✨ Clean completed!" 

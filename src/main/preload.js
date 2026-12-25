@@ -45,7 +45,7 @@ const api = {
   getConfig: () => ipcRenderer.invoke('config:get'),
   setConfig: (key, value) => ipcRenderer.invoke('config:set', key, value),
   setAllConfig: (config) => ipcRenderer.invoke('config:setAll', config),
-  getSecretsForRequest: () => ipcRenderer.invoke('config:getSecretsForRequest'),
+  getGenerationUsage: (payload) => ipcRenderer.invoke('llm:getGenerationUsage', payload),
   testApiConfiguration: (opts) => ipcRenderer.invoke('api:testConfiguration', opts),
   testProviderApiKey: (opts) => ipcRenderer.invoke('api:testProvider', opts),
   openSettings: () => ipcRenderer.send('open-settings'),
@@ -57,7 +57,7 @@ const api = {
     ipcRenderer.removeListener('settings-updated', callback);
   },
   writeLastApiResult: (payload) => ipcRenderer.invoke('write-last-api-result', payload),
-  writeDebugFile: (filename, data) => ipcRenderer.invoke('write-debug-file', filename, data),
+  writeDebugFile: (kind, data) => ipcRenderer.invoke('write-debug-file', kind, data),
   llmStream: (payload) => llmStreamWithAccumulation(payload),
   llmAbort: (requestId) => ipcRenderer.invoke('llm:abort', { requestId }),
   llmModels: () => ipcRenderer.invoke('llm:models'),
@@ -68,7 +68,6 @@ const api = {
   readThirdPartyNotices: () => ipcRenderer.invoke('shell:readThirdPartyNotices'),
   getOpenRouterKeyInfo: () => ipcRenderer.invoke('getOpenRouterKeyInfo'),
   // App DB (same surface as webAPI for Cost tab and custom prompts)
-  logApiCall: (payload) => ipcRenderer.invoke('appDb:log', payload),
   getTotalCostFromDatabase: () => ipcRenderer.invoke('appDb:getTotalCost').then((r) => ({ total_cost: r?.total_cost ?? 0 })),
   getSummaryByFunction: (from, to) => ipcRenderer.invoke('appDb:getSummaryByFunction', from, to).then((r) => r?.rows ?? []),
   getSummaryByModel: (from, to) => ipcRenderer.invoke('appDb:getSummaryByModel', from, to).then((r) => r?.rows ?? []),
@@ -120,14 +119,3 @@ const api = {
 };
 
 contextBridge.exposeInMainWorld('electronAPI', api);
-
-window.addEventListener('DOMContentLoaded', () => {
-  const replaceText = (selector, text) => {
-    const element = document.getElementById(selector);
-    if (element) element.innerText = text;
-  };
-
-  for (const type of ['chrome', 'node', 'electron']) {
-    replaceText(`${type}-version`, process.versions[type]);
-  }
-});

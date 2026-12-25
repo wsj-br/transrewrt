@@ -6,13 +6,16 @@ services:
     container_name: transrewrt
     restart: unless-stopped
     ports:
-      - "5000:5000"
+      # Publish HTTP on loopback only. Put a TLS reverse proxy in front for remote access.
+      - "127.0.0.1:5000:5000"
     volumes:
       - transrewrt-data:/app/data
     networks:
       - transrewrt-network
     environment:
       - PORT=5000
+      - HOST=0.0.0.0
+      - TRUST_PROXY=1
       - TZ=${TZ:-Europe/London}
       - NEXT_TELEMETRY_DISABLED=1
       - ASTRO_TELEMETRY_DISABLED=1

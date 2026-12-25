@@ -9,7 +9,9 @@ import {
   getDeleteCutoffIso,
 } from '../utils/misc/costUtils';
 import ConfirmModal from './ConfirmModal';
+import PasswordInput from './PasswordInput';
 import webAPI from '../utils/api/webApiClient';
+import { MIN_PASSPHRASE_LENGTH } from '../../shared/configBackup/constants.js';
 import { getAppearanceFontOptions, resolveAppearanceFontFamilyCss } from '../utils/misc/appearanceFontOptions';
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -123,8 +125,13 @@ const SettingsGeneralTab = ({
   const [restoreClearHistory, setRestoreClearHistory] = useState(false);
   const [restoreUsageData, setRestoreUsageData] = useState(false);
   const [backupIncludeUsage, setBackupIncludeUsage] = useState(false);
+  const [backupPassphrase, setBackupPassphrase] = useState('');
+  const [backupPassphraseConfirm, setBackupPassphraseConfirm] = useState('');
+  const [restorePassphrase, setRestorePassphrase] = useState('');
   const [pendingRestoreFile, setPendingRestoreFile] = useState(null);
   const restoreFileInputRef = useRef(null);
+  const backupPassphraseReady =
+    backupPassphrase.length >= MIN_PASSPHRASE_LENGTH && backupPassphrase === backupPassphraseConfirm;
 
   const historyDeleteRangeOptions = useMemo(
     () => [
@@ -167,6 +174,7 @@ const SettingsGeneralTab = ({
     const costApi = getCostApi();
     if (typeof costApi.deleteExecutionHistory === 'function') {
       try {
+        // Self-service delete: removes only the current user's history; other accounts are not affected.
         await costApi.deleteExecutionHistory(null, null);
       } catch {
         /* still turn setting off */
@@ -202,11 +210,15 @@ const SettingsGeneralTab = ({
     setBackupSuccess(null);
     setBackupBusy(true);
     try {
+      if (!backupPassphraseReady) {
+        setBackupError(t('Enter a passphrase of at least {{n}} characters, twice.', { n: MIN_PASSPHRASE_LENGTH }));
+        return;
+      }
       if (isWeb) {
-        const r = await webAPI.downloadConfigBackup({ includeUsageData: backupIncludeUsage });
+        const r = await webAPI.downloadConfigBackup({ includeUsageData: backupIncludeUsage, passphrase: backupPassphrase });
         setBackupSuccess(backupSuccessMessage(r?.filename));
       } else if (window.electronAPI?.exportConfigBackup) {
-        const r = await window.electronAPI.exportConfigBackup({ includeUsageData: backupIncludeUsage });
+        const r = await window.electronAPI.exportConfigBackup({ includeUsageData: backupIncludeUsage, passphrase: backupPassphrase });
         if (r?.canceled) { /* user dismissed */ }
         else if (r?.ok) { setBackupSuccess(backupSuccessMessage(r.filename)); }
         else { setBackupError(t('Backup failed.')); }
@@ -224,6 +236,7 @@ const SettingsGeneralTab = ({
     setPendingRestoreFile(null);
     setRestoreClearHistory(false);
     setRestoreUsageData(false);
+    setRestorePassphrase('');
     if (restoreFileInputRef.current) restoreFileInputRef.current.value = '';
     setShowRestoreBackupConfirm(true);
   };
@@ -241,7 +254,16 @@ const SettingsGeneralTab = ({
     try {
       if (isWeb) {
         if (!pendingRestoreFile) throw new Error(t('No file selected.'));
-        await webAPI.restoreConfigBackup(pendingRestoreFile, { clearHistory: restoreClearHistory, restoreUsageData });
+        const r = await webAPI.restoreConfigBackup(pendingRestoreFile, {
+          clearHistory: restoreClearHistory,
+          restoreUsageData,
+          passphrase: restorePassphrase,
+        });
+        setBackupSuccess(
+          r?.legacyUnencrypted
+            ? t('Configuration restored from an unencrypted backup. You may need to sign in again. New backups are encrypted with a passphrase.')
+            : t('Configuration restored. You may need to sign in again.'),
+        );
       } else if (window.electronAPI?.importConfigBackup) {
         if (!pendingRestoreFile) throw new Error(t('No file selected.'));
         const getPath = window.electronAPI.getPathForFile;
@@ -249,10 +271,21 @@ const SettingsGeneralTab = ({
         let filePath;
         try { filePath = getPath(pendingRestoreFile); } catch { filePath = ''; }
         if (!filePath) throw new Error(t('No file selected.'));
-        const r = await window.electronAPI.importConfigBackup({ filePath, clearHistory: restoreClearHistory, restoreUsageData });
+        const r = await window.electronAPI.importConfigBackup({
+          filePath,
+          clearHistory: restoreClearHistory,
+          restoreUsageData,
+          passphrase: restorePassphrase,
+        });
         if (!r?.ok) throw new Error(t('Restore failed.'));
+        setBackupSuccess(
+          r?.legacyUnencrypted
+            ? t('Configuration restored from an unencrypted backup. New backups are encrypted with a passphrase.')
+            : t('Configuration restored.'),
+        );
+      } else {
+        setBackupSuccess(t('Configuration restored.'));
       }
-      setBackupSuccess(isWeb ? t('Configuration restored. You may need to sign in again.') : t('Configuration restored.'));
       setShowRestoreBackupConfirm(false);
       setPendingRestoreFile(null);
     } catch (err) {
@@ -711,6 +744,9 @@ const SettingsGeneralTab = ({
                 {t('Configuration Backup')}
               </h3>
               <div className="ps-6">
+                <p className="m-0 mb-3 text-sm text-muted-foreground leading-snug">
+                  {t('This backup includes provider API keys, account password hashes, and the key used to encrypt stored secrets. Anyone with the file and the passphrase can use those credentials. Keep it private and use a passphrase of at least {{n}} characters.', { n: MIN_PASSPHRASE_LENGTH })}
+                </p>
                 <div className="mb-3">
                   <div className="flex items-center gap-2">
                     <Checkbox
@@ -721,8 +757,26 @@ const SettingsGeneralTab = ({
                     <Label htmlFor="backup-include-usage" className="m-0 cursor-pointer">{t('Include usage data in the backup')}</Label>
                   </div>
                 </div>
+                <div className="mb-3 grid gap-2 sm:grid-cols-2">
+                  <PasswordInput
+                    id="backup-passphrase"
+                    label={t('Backup passphrase')}
+                    value={backupPassphrase}
+                    onChange={setBackupPassphrase}
+                    autoComplete="new-password"
+                    disabled={backupBusy}
+                  />
+                  <PasswordInput
+                    id="backup-passphrase-confirm"
+                    label={t('Confirm passphrase')}
+                    value={backupPassphraseConfirm}
+                    onChange={setBackupPassphraseConfirm}
+                    autoComplete="new-password"
+                    disabled={backupBusy}
+                  />
+                </div>
                 <div className="flex flex-wrap gap-2.5 items-center mb-3">
-                  <Button size="sm" disabled={backupBusy} onClick={runConfigBackup}>
+                  <Button size="sm" disabled={backupBusy || !backupPassphraseReady} onClick={runConfigBackup}>
                     {backupBusy ? t('Working…') : t('Backup configuration')}
                   </Button>
                   <Button variant="outline" size="sm" disabled={backupBusy} onClick={onRestoreBackupClick}>
@@ -761,16 +815,29 @@ const SettingsGeneralTab = ({
                 <input
                   ref={restoreFileInputRef}
                   type="file"
-                  accept=".zip,application/zip"
+                  accept=".trbk,.zip,application/octet-stream,application/zip"
                   className="hidden"
                   onChange={onRestoreBackupFileSelected}
                 />
                 <Button variant="outline" size="sm" type="button" onClick={() => restoreFileInputRef.current?.click()}>
-                  {t('Select backup ZIP…')}
+                  {t('Select backup file…')}
                 </Button>
                 <span className="text-xs text-muted-foreground break-all">
                   {pendingRestoreFile?.name || t('No file selected yet.')}
                 </span>
+              </div>
+              <div className="mb-4">
+                <PasswordInput
+                  id="restore-passphrase"
+                  label={t('Passphrase (required for encrypted backups)')}
+                  value={restorePassphrase}
+                  onChange={setRestorePassphrase}
+                  autoComplete="current-password"
+                  disabled={backupBusy}
+                />
+                <p className="m-0 mt-2 text-xs text-muted-foreground">
+                  {t('Older unencrypted ZIP backups still restore. Encrypted backups need the passphrase used when they were created.')}
+                </p>
               </div>
               <div className="flex flex-col gap-2.5">
                 <div className="flex items-center gap-2">

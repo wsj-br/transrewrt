@@ -8,6 +8,8 @@ const crypto = require("crypto");
 const express = require("express");
 const argon2 = require("argon2");
 const { buildDefaultUserPreferencesPayload } = require("../utils/defaultUserPreferences.js");
+const { renameUsageSnapshot, deleteUserAndDetachUsage } = require("../utils/userLifecycle.js");
+const { requireAdmin } = require("../utils/authMiddleware.js");
 
 async function hashPassword(password) {
   return argon2.hash(password, {
@@ -16,13 +18,6 @@ async function hashPassword(password) {
     timeCost: 2,
     parallelism: 1,
   });
-}
-
-function requireAdmin(req, res, next) {
-  if (req.authSession?.role !== "admin") {
-    return res.status(403).json({ error: "Admin access required" });
-  }
-  next();
 }
 
 /**
@@ -126,6 +121,7 @@ module.exports = function createUsersRouter(getDb, log, appDb, configFile, defau
       db.prepare(
         "UPDATE users SET username = ?, role = ?, last_update = ?, must_change_password = ? WHERE id = ?",
       ).run(newUsername, user.username === "admin" ? "admin" : newRole, now, mustChange, id);
+      if (newUsername !== user.username) renameUsageSnapshot(db, id, newUsername);
       const updated = db.prepare(
         "SELECT id, username, role, created_at, last_login, last_update, must_change_password FROM users WHERE id = ?",
       ).get(id);
@@ -186,10 +182,7 @@ module.exports = function createUsersRouter(getDb, log, appDb, configFile, defau
       if (user.username === "admin") {
         return res.status(400).json({ error: "Admin user cannot be deleted" });
       }
-      db.prepare("DELETE FROM sessions WHERE user_id = ?").run(id);
-      db.prepare("DELETE FROM user_preferences WHERE user_id = ?").run(id);
-      db.prepare("DELETE FROM custom_prompts WHERE user_id = ?").run(id);
-      db.prepare("DELETE FROM users WHERE id = ?").run(id);
+      deleteUserAndDetachUsage(db, id);
       res.json({ success: true });
     } catch (err) {
       log.error("[API] DELETE /api/users/:id - Error: " + err.message, { stack: err.stack });

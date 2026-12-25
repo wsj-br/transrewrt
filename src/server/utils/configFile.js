@@ -5,6 +5,7 @@
 
 const fs = require("fs");
 const lockfile = require("proper-lockfile");
+const { writeFileAtomicSync } = require("../../shared/atomicWrite.js");
 
 const STATE_KEYS = [
   "last_used_model",
@@ -57,6 +58,20 @@ function canonicalStringify(obj) {
 }
 
 /**
+ * Keep a copy of a file that failed to parse before it is overwritten, so corrupt settings are recoverable.
+ * Best effort: a failure here must not block the save.
+ */
+function preserveUnreadableFile(filePath, content) {
+  if (!content || !content.trim()) return;
+  try {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    fs.writeFileSync(`${filePath}.corrupt-${stamp}`, content, { encoding: "utf8", mode: 0o600 });
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
  * Create config file helpers bound to paths and logger.
  * @param {string} configPath
  * @param {string} statePath
@@ -74,7 +89,7 @@ function createConfigFile(configPath, statePath, defaultConfigPath, log) {
       const dir = require("path").dirname(configPath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       if (!fs.existsSync(configPath)) {
-        fs.writeFileSync(configPath, "{}", "utf8");
+        writeFileAtomicSync(configPath, "{}");
       }
       release = lockfile.lockSync(configPath, lockOpts);
       let userConfig = {};
@@ -106,7 +121,7 @@ function createConfigFile(configPath, statePath, defaultConfigPath, log) {
     try {
       const dir = require("path").dirname(configPath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      if (!fs.existsSync(configPath)) fs.writeFileSync(configPath, "{}", "utf8");
+      if (!fs.existsSync(configPath)) writeFileAtomicSync(configPath, "{}");
       release = lockfile.lockSync(configPath, lockOpts);
       const newContent = JSON.stringify(config, null, 2);
       let current;
@@ -120,11 +135,12 @@ function createConfigFile(configPath, statePath, defaultConfigPath, log) {
         currentParsed = current ? JSON.parse(current) : {};
       } catch {
         currentParsed = {};
+        preserveUnreadableFile(configPath, current);
       }
       if (canonicalStringify(currentParsed) === canonicalStringify(config)) {
         return true;
       }
-      fs.writeFileSync(configPath, newContent, "utf8");
+      writeFileAtomicSync(configPath, newContent);
       logger.info("[CONFIG] Config saved.");
       return true;
     } catch (err) {
@@ -215,11 +231,11 @@ function createConfigFile(configPath, statePath, defaultConfigPath, log) {
     try {
       const dir = require("path").dirname(configPath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      if (!fs.existsSync(configPath)) fs.writeFileSync(configPath, "{}", "utf8");
+      if (!fs.existsSync(configPath)) writeFileAtomicSync(configPath, "{}");
       release = lockfile.lockSync(configPath, lockOpts);
       const next = obj && typeof obj === "object" ? obj : {};
       const newContent = JSON.stringify(next, null, 2);
-      fs.writeFileSync(configPath, newContent, "utf8");
+      writeFileAtomicSync(configPath, newContent);
       logger.info("[CONFIG] Config file written (backup restore).");
       return true;
     } catch (err) {
@@ -273,10 +289,10 @@ function createConfigFile(configPath, statePath, defaultConfigPath, log) {
     try {
       const dir = require("path").dirname(statePath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      if (!fs.existsSync(statePath)) fs.writeFileSync(statePath, "{}", "utf8");
+      if (!fs.existsSync(statePath)) writeFileAtomicSync(statePath, "{}");
       release = lockfile.lockSync(statePath, lockOpts);
       const next = obj && typeof obj === "object" ? obj : {};
-      fs.writeFileSync(statePath, JSON.stringify(next, null, 2), "utf8");
+      writeFileAtomicSync(statePath, JSON.stringify(next, null, 2));
       return true;
     } catch (err) {
       logger.error("[STATE] writeStateFileOnly failed: " + err.message, { stack: err.stack });
@@ -298,7 +314,7 @@ function createConfigFile(configPath, statePath, defaultConfigPath, log) {
     try {
       const dir = require("path").dirname(statePath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      if (!fs.existsSync(statePath)) fs.writeFileSync(statePath, "{}", "utf8");
+      if (!fs.existsSync(statePath)) writeFileAtomicSync(statePath, "{}");
       release = lockfile.lockSync(statePath, lockOpts);
       let current;
       try {
@@ -315,7 +331,7 @@ function createConfigFile(configPath, statePath, defaultConfigPath, log) {
       if (canonicalStringify(currentParsed) === canonicalStringify(state)) {
         return true;
       }
-      fs.writeFileSync(statePath, JSON.stringify(state, null, 2), "utf8");
+      writeFileAtomicSync(statePath, JSON.stringify(state, null, 2));
       return true;
     } catch (err) {
       logger.error("[STATE] Failed to save state: " + err.message, { stack: err.stack });

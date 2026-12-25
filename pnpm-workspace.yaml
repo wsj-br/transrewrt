@@ -122,6 +122,10 @@ overrides:
   domutils@>=1.0.0 <=4.0.2: ^4.1.0
   semver@>=7.0.0 <7.8.6: ^7.8.6
   tar@<8.0.2: ^8.0.2
+  # @electron/rebuild@4 pins node-gyp@12, which calls tar's stream API. The tar floor above
+  # forces tar@8, which only exposes the async API, so header extraction fails during postinstall.
+  # node-gyp@13 uses tar@8 correctly. Scoped to @electron/rebuild so other node-gyp users stay put.
+  '@electron/rebuild>node-gyp': ^13.2.0
 
 permissions:
   ai:

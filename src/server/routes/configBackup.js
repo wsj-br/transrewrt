@@ -1,12 +1,12 @@
 /**
- * Admin-only configuration backup: GET /config/backup, POST /config/backup/restore
+ * Admin-only configuration backup: POST /config/backup, POST /config/backup/restore
  */
 
 const express = require("express");
-const { ZipArchive } = require("archiver");
 const multer = require("multer");
-const { buildWebBackupMap, applyWebRestore } = require("../utils/configBackupOps.js");
+const { buildEncryptedWebBackup, applyWebRestore } = require("../utils/configBackupOps.js");
 const { configBackupFileStem } = require("../../shared/configBackup/zipUtils.js");
+const { MIN_PASSPHRASE_LENGTH, ENCRYPTED_BACKUP_EXTENSION } = require("../../shared/configBackup/constants.js");
 
 function requireAdmin(req, res, next) {
   if (req.authSession?.role !== "admin") {
@@ -31,40 +31,34 @@ const upload = multer({
 module.exports = function createConfigBackupRouter(configFile, getDb, appDb, dataDir, defaultConfigPath, log) {
   const router = express.Router();
 
-  router.get("/config/backup", requireAdmin, (req, res) => {
+  router.post("/config/backup", requireAdmin, async (req, res) => {
     try {
-      const includeUsageData = req.query?.includeUsageData === "true";
-      const map = buildWebBackupMap({
-        getDb,
-        readConfigFileOnly: configFile.readConfigFileOnly,
-        readStateFileOnly: configFile.readStateFileOnly,
-        dataDir,
-        includeUsageData,
-      });
-
+      const includeUsageData = req.body?.includeUsageData === true || req.query?.includeUsageData === "true";
+      const passphrase = req.body?.passphrase;
+      if (typeof passphrase !== "string" || passphrase.length < MIN_PASSPHRASE_LENGTH) {
+        return res.status(400).json({
+          error: `Passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters`,
+        });
+      }
+      const encrypted = await buildEncryptedWebBackup(
+        {
+          getDb,
+          readConfigFileOnly: configFile.readConfigFileOnly,
+          readStateFileOnly: configFile.readStateFileOnly,
+          dataDir,
+          includeUsageData,
+        },
+        passphrase,
+      );
       const stem = configBackupFileStem();
-      res.setHeader("Content-Type", "application/zip");
+      res.setHeader("Content-Type", "application/octet-stream");
       res.setHeader(
         "Content-Disposition",
-        `attachment; filename="${stem}.zip"`,
+        `attachment; filename="${stem}.${ENCRYPTED_BACKUP_EXTENSION}"`,
       );
-
-      const archive = new ZipArchive({ zlib: { level: 9 } });
-      archive.on("error", (err) => {
-        log.error("[BACKUP] archiver error: " + err.message, { stack: err.stack });
-        if (!res.headersSent) {
-          res.status(500).json({ error: err.message });
-        }
-      });
-      archive.pipe(res);
-      for (const [name, buf] of map.entries()) {
-        archive.append(buf, { name });
-      }
-      archive.finalize().catch((err) => {
-        log.error("[BACKUP] finalize error: " + err.message, { stack: err.stack });
-      });
+      res.send(encrypted);
     } catch (err) {
-      log.error("[BACKUP] GET backup: " + err.message, { stack: err.stack });
+      log.error("[BACKUP] POST backup: " + err.message, { stack: err.stack });
       res.status(500).json({ error: err.message });
     }
   });
@@ -84,6 +78,7 @@ module.exports = function createConfigBackupRouter(configFile, getDb, appDb, dat
           req.body?.clear_execution_data === "true";
         const restoreUsageData =
           req.body?.restoreUsageData === "true" || req.body?.restoreUsageData === true;
+        const passphrase = typeof req.body?.passphrase === "string" ? req.body.passphrase : "";
 
         const ctx = {
           getDb,
@@ -98,9 +93,13 @@ module.exports = function createConfigBackupRouter(configFile, getDb, appDb, dat
           seedDefaultAdmin: appDb.seedDefaultAdmin,
         };
 
-        await applyWebRestore(ctx, req.file.buffer, { clearHistory, restoreUsageData });
+        const result = await applyWebRestore(ctx, req.file.buffer, {
+          clearHistory,
+          restoreUsageData,
+          passphrase,
+        });
         log.info("[BACKUP] Restore completed successfully");
-        res.json({ ok: true });
+        res.json({ ok: true, legacyUnencrypted: !!result?.legacyUnencrypted });
       } catch (err) {
         log.error("[BACKUP] Restore failed: " + err.message, { stack: err.stack });
         res.status(400).json({ error: err.message || "Restore failed" });

@@ -5,8 +5,6 @@ import apiService from "../services/apiService";
 import webAPI from "../utils/api/webApiClient";
 import * as sessionExpiredHandler from "../utils/misc/sessionExpiredHandler";
 import { FREE_MODEL_ID, UI_LANGUAGES } from "../constants";
-import { getTextStats } from "../utils/misc/formatUtils";
-import { wordAlternativeDisplayText } from "../utils/misc/wordAlternativeUtils";
 import { useCostTracking } from "../hooks/useCostTracking";
 import { useModelManagement } from "../hooks/useModelManagement";
 import i18n, { loadLocale, SOURCE_LOCALE } from "../i18n";
@@ -23,6 +21,7 @@ import {
 } from "../utils/presets/resolveEasyPresetModel";
 import { STARTUP_FETCH_MS, STARTUP_SAFETY_MS, withTimeout } from "../utils/misc/startupUtils";
 import type { LlmCallResult } from "../types/llm";
+import type { RewriteRequest, TransformRequest, TranslateRequest } from "../types/processingRequests";
 
 // Create the context
 const AppContext = createContext();
@@ -367,7 +366,7 @@ export const AppProvider = ({ children }) => {
     }
   }, [refreshPresetsCatalog]);
 
-  const { writeLastApiResult, logApiCall, applyCostToResult } = useCostTracking();
+  const { writeLastApiResult, applyCostToResult } = useCostTracking();
   const { removeModelFromList, isUnavailableModelError, handleUnavailableModel } = useModelManagement(
     configManager,
     setSetting,
@@ -456,7 +455,8 @@ export const AppProvider = ({ children }) => {
   }, [experienceMode, easyProvider, settings.selected_preset_id, easyPresets, setSetting]);
 
   // Translate text
-  const translate = async (text, targetLang, model, sourceLang = null, signal = null) => {
+  const translate = async (request: TranslateRequest) => {
+    const { text, targetLang, model, sourceLang = null, signal = null, glossaryTerms = [] } = request;
     setLoading(true);
     setError(null);
 
@@ -477,64 +477,19 @@ export const AppProvider = ({ children }) => {
         raw: result,
       });
 
-      logApiCall("translate", result, {
-        source_lang: sourceLang || "",
-        target_lang: targetLang || "",
-      });
-
-      // Log to cost DB / server: include selected target language for this run
-      const translateInputStats = getTextStats(typeof text === "string" ? text : "");
-      const translateOutputStats = getTextStats(result.content ?? "");
-      const translatePayload: Record<string, unknown> = {
-        timestamp: new Date().toISOString(),
-        type: "translate",
-        model: result.model_used || modelToUse,
-        prompt_tokens:
-          result.usage?.prompt_tokens ??
-          (result.request_bytes != null ? Math.round(result.request_bytes / 4) : null),
-        completion_tokens:
-          result.usage?.completion_tokens ??
-          (result.response_bytes != null ? Math.round(result.response_bytes / 4) : null),
-        duration_ms: result.duration_ms ?? null,
-        cost: result.calculated_cost ?? result.usage?.cost ?? null,
-        total_cost: result.total_cost ?? null,
-        tps: (() => {
-          const totalTokens =
-            (result.usage?.prompt_tokens || 0) + (result.usage?.completion_tokens || 0);
-          const durationSec = result.duration_ms ? result.duration_ms / 1000 : 0;
-          return durationSec > 0 ? totalTokens / durationSec : null;
-        })(),
-        username: currentUser?.username ?? null,
-        input_chars: translateInputStats.chars,
-        input_words: translateInputStats.words,
-        input_paragraphs: translateInputStats.paragraphs,
-        output_chars: translateOutputStats.chars,
-        output_words: translateOutputStats.words,
-        output_paragraphs: translateOutputStats.paragraphs,
-      };
-      if (settings.keep_execution_history !== false) {
-        translatePayload.input_text = typeof text === "string" ? text : "";
-        translatePayload.output_text = result.content ?? "";
-      }
-      if (typeof window !== "undefined" && window.electronAPI?.logApiCall) {
-        window.electronAPI.logApiCall(translatePayload).catch((err) => console.warn("[Electron] appDb log failed:", err));
-      }
-      if (typeof window !== "undefined" && !window.electronAPI?.getConfig && webAPI.logApiCall) {
-        webAPI.logApiCall(translatePayload);
-      }
-
       return result;
     };
 
     try {
-      const result = (await apiService.translate(
+      const result = (await apiService.translate({
         text,
         targetLang,
-        effectiveModel,
+        model: effectiveModel,
         sourceLang,
         signal,
+        glossaryTerms,
         promptHint,
-      )) as LlmCallResult;
+      })) as LlmCallResult;
       return await finalizeTranslate(result, effectiveModel);
     } catch (err) {
       if (err.name === "AbortError") throw err;
@@ -544,14 +499,15 @@ export const AppProvider = ({ children }) => {
 
         if (fromPresetCatalog && fallbackModel) {
           try {
-            const fallbackResult = await apiService.translate(
+            const fallbackResult = await apiService.translate({
               text,
               targetLang,
-              fallbackModel,
+              model: fallbackModel,
               sourceLang,
               signal,
+              glossaryTerms,
               promptHint,
-            );
+            });
             return await finalizeTranslate(fallbackResult, fallbackModel);
           } catch (fallbackErr) {
             finalErr = fallbackErr;
@@ -609,51 +565,6 @@ export const AppProvider = ({ children }) => {
         total_cost: result.total_cost,
         raw: result,
       });
-
-      logApiCall("translate_alternative", result, {
-        source_lang: sourceLang || "",
-        target_lang: targetLang || "",
-      });
-
-      const altInputStats = getTextStats(typeof originalText === "string" ? originalText : "");
-      const altOutputStats = getTextStats(result.content ?? "");
-      const altPayload: Record<string, unknown> = {
-        timestamp: new Date().toISOString(),
-        type: "translate_alternative",
-        model: result.model_used || modelToUse,
-        prompt_tokens:
-          result.usage?.prompt_tokens ??
-          (result.request_bytes != null ? Math.round(result.request_bytes / 4) : null),
-        completion_tokens:
-          result.usage?.completion_tokens ??
-          (result.response_bytes != null ? Math.round(result.response_bytes / 4) : null),
-        duration_ms: result.duration_ms ?? null,
-        cost: result.calculated_cost ?? result.usage?.cost ?? null,
-        total_cost: result.total_cost ?? null,
-        tps: (() => {
-          const totalTokens =
-            (result.usage?.prompt_tokens || 0) + (result.usage?.completion_tokens || 0);
-          const durationSec = result.duration_ms ? result.duration_ms / 1000 : 0;
-          return durationSec > 0 ? totalTokens / durationSec : null;
-        })(),
-        username: currentUser?.username ?? null,
-        input_chars: altInputStats.chars,
-        input_words: altInputStats.words,
-        input_paragraphs: altInputStats.paragraphs,
-        output_chars: altOutputStats.chars,
-        output_words: altOutputStats.words,
-        output_paragraphs: altOutputStats.paragraphs,
-      };
-      if (settings.keep_execution_history !== false) {
-        altPayload.input_text = typeof originalText === "string" ? originalText : "";
-        altPayload.output_text = result.content ?? "";
-      }
-      if (typeof window !== "undefined" && window.electronAPI?.logApiCall) {
-        window.electronAPI.logApiCall(altPayload).catch((err) => console.warn("[Electron] appDb log failed:", err));
-      }
-      if (typeof window !== "undefined" && !window.electronAPI?.getConfig && webAPI.logApiCall) {
-        webAPI.logApiCall(altPayload);
-      }
 
       return result;
     };
@@ -742,57 +653,6 @@ export const AppProvider = ({ children }) => {
         raw: result,
       });
 
-      logApiCall("translate_word_alternatives", result, {
-        source_lang: sourceLang || "",
-        target_lang: targetLang || "",
-      });
-
-      const inputStats = getTextStats(typeof originalText === "string" ? originalText : "");
-      const outputStats = getTextStats(
-        Array.isArray(result.alternatives)
-          ? result.alternatives.map(wordAlternativeDisplayText).join(" | ")
-          : "",
-      );
-      const payload: Record<string, unknown> = {
-        timestamp: new Date().toISOString(),
-        type: "translate_word_alternatives",
-        model: result.model_used || modelToUse,
-        prompt_tokens:
-          result.usage?.prompt_tokens ??
-          (result.request_bytes != null ? Math.round(result.request_bytes / 4) : null),
-        completion_tokens:
-          result.usage?.completion_tokens ??
-          (result.response_bytes != null ? Math.round(result.response_bytes / 4) : null),
-        duration_ms: result.duration_ms ?? null,
-        cost: result.calculated_cost ?? result.usage?.cost ?? null,
-        total_cost: result.total_cost ?? null,
-        tps: (() => {
-          const totalTokens =
-            (result.usage?.prompt_tokens || 0) + (result.usage?.completion_tokens || 0);
-          const durationSec = result.duration_ms ? result.duration_ms / 1000 : 0;
-          return durationSec > 0 ? totalTokens / durationSec : null;
-        })(),
-        username: currentUser?.username ?? null,
-        input_chars: inputStats.chars,
-        input_words: inputStats.words,
-        input_paragraphs: inputStats.paragraphs,
-        output_chars: outputStats.chars,
-        output_words: outputStats.words,
-        output_paragraphs: outputStats.paragraphs,
-      };
-      if (settings.keep_execution_history !== false) {
-        payload.input_text = typeof originalText === "string" ? originalText : "";
-        payload.output_text = Array.isArray(result.alternatives)
-          ? result.alternatives.map(wordAlternativeDisplayText).join("\n")
-          : "";
-      }
-      if (typeof window !== "undefined" && window.electronAPI?.logApiCall) {
-        window.electronAPI.logApiCall(payload).catch((err) => console.warn("[Electron] appDb log failed:", err));
-      }
-      if (typeof window !== "undefined" && !window.electronAPI?.getConfig && webAPI.logApiCall) {
-        webAPI.logApiCall(payload);
-      }
-
       return result;
     };
 
@@ -873,29 +733,6 @@ export const AppProvider = ({ children }) => {
         total_cost: result.total_cost,
         raw: result,
       });
-      logApiCall("translate-prompt", result, { target_lang: targetLang || "" });
-
-      const payload = {
-        timestamp: new Date().toISOString(),
-        type: "transform",
-        model: result.model_used || modelToUse,
-        target_lang: targetLang || null,
-        transform_prompt: "Translate prompt (button)",
-        prompt_tokens:
-          result.usage?.prompt_tokens ?? (result.request_bytes != null ? Math.round(result.request_bytes / 4) : null),
-        completion_tokens:
-          result.usage?.completion_tokens ?? (result.response_bytes != null ? Math.round(result.response_bytes / 4) : null),
-        duration_ms: result.duration_ms ?? null,
-        cost: result.calculated_cost ?? result.usage?.cost ?? null,
-        total_cost: result.total_cost ?? null,
-        username: currentUser?.username ?? null,
-      };
-      if (typeof window !== "undefined" && window.electronAPI?.logApiCall) {
-        window.electronAPI.logApiCall(payload).catch((err) => console.warn("[Electron] appDb log failed:", err));
-      }
-      if (typeof window !== "undefined" && !window.electronAPI?.getConfig && webAPI.logApiCall) {
-        webAPI.logApiCall(payload);
-      }
       return result;
     };
 
@@ -967,26 +804,6 @@ export const AppProvider = ({ children }) => {
         total_cost: result.total_cost,
         raw: result,
       });
-      logApiCall("improve-prompt-config", result, {});
-      const payload = {
-        timestamp: new Date().toISOString(),
-        type: "transform",
-        model: result.model_used || effectiveModel,
-        target_lang: null,
-        transform_prompt: "Improve prompt (button)",
-        prompt_tokens: result.usage?.prompt_tokens ?? (result.request_bytes != null ? Math.round(result.request_bytes / 4) : null),
-        completion_tokens: result.usage?.completion_tokens ?? (result.response_bytes != null ? Math.round(result.response_bytes / 4) : null),
-        duration_ms: result.duration_ms ?? null,
-        cost: result.calculated_cost ?? result.usage?.cost ?? null,
-        total_cost: result.total_cost ?? null,
-        username: currentUser?.username ?? null,
-      };
-      if (typeof window !== "undefined" && window.electronAPI?.logApiCall) {
-        window.electronAPI.logApiCall(payload).catch((err) => console.warn("[Electron] appDb log failed:", err));
-      }
-      if (typeof window !== "undefined" && !window.electronAPI?.getConfig && webAPI.logApiCall) {
-        webAPI.logApiCall(payload);
-      }
       return result;
     } catch (err) {
       if (err.name === "AbortError") throw err;
@@ -1033,26 +850,6 @@ export const AppProvider = ({ children }) => {
         total_cost: result.total_cost,
         raw: result,
       });
-      logApiCall("generate-prompt-config", result, {});
-      const payload = {
-        timestamp: new Date().toISOString(),
-        type: "transform",
-        model: result.model_used || effectiveModel,
-        target_lang: null,
-        transform_prompt: "Generate prompt (button)",
-        prompt_tokens: result.usage?.prompt_tokens ?? (result.request_bytes != null ? Math.round(result.request_bytes / 4) : null),
-        completion_tokens: result.usage?.completion_tokens ?? (result.response_bytes != null ? Math.round(result.response_bytes / 4) : null),
-        duration_ms: result.duration_ms ?? null,
-        cost: result.calculated_cost ?? result.usage?.cost ?? null,
-        total_cost: result.total_cost ?? null,
-        username: currentUser?.username ?? null,
-      };
-      if (typeof window !== "undefined" && window.electronAPI?.logApiCall) {
-        window.electronAPI.logApiCall(payload).catch((err) => console.warn("[Electron] appDb log failed:", err));
-      }
-      if (typeof window !== "undefined" && !window.electronAPI?.getConfig && webAPI.logApiCall) {
-        webAPI.logApiCall(payload);
-      }
       return result;
     } catch (err) {
       if (err.name === "AbortError") throw err;
@@ -1077,7 +874,8 @@ export const AppProvider = ({ children }) => {
   };
 
   // Rewrite text
-  const rewrite = async (text, mode, model, signal = null, sourceLang = null) => {
+  const rewrite = async (request: RewriteRequest) => {
+    const { text, mode, model, signal = null, sourceLang = null } = request;
     setLoading(true);
     setError(null);
 
@@ -1097,48 +895,6 @@ export const AppProvider = ({ children }) => {
         total_cost: result.total_cost,
         raw: result,
       });
-
-      logApiCall("rewrite", result, { rewrite_mode: mode || "", source_lang: sourceLang || "" });
-
-      const rewriteInputStats = getTextStats(typeof text === "string" ? text : "");
-      const rewriteOutputStats = getTextStats(result.content ?? "");
-      const rewritePayload: Record<string, unknown> = {
-        timestamp: new Date().toISOString(),
-        type: "rewrite",
-        model: result.model_used || modelToUse,
-        source_lang: sourceLang || null,
-        target_lang: null,
-        rewrite_mode: mode || null,
-        prompt_tokens:
-          result.usage?.prompt_tokens ?? (result.request_bytes != null ? Math.round(result.request_bytes / 4) : null),
-        completion_tokens:
-          result.usage?.completion_tokens ?? (result.response_bytes != null ? Math.round(result.response_bytes / 4) : null),
-        duration_ms: result.duration_ms ?? null,
-        cost: result.calculated_cost ?? result.usage?.cost ?? null,
-        total_cost: result.total_cost ?? null,
-        tps: (() => {
-          const totalTokens = (result.usage?.prompt_tokens || 0) + (result.usage?.completion_tokens || 0);
-          const durationSec = result.duration_ms ? result.duration_ms / 1000 : 0;
-          return durationSec > 0 ? totalTokens / durationSec : null;
-        })(),
-        username: currentUser?.username ?? null,
-        input_chars: rewriteInputStats.chars,
-        input_words: rewriteInputStats.words,
-        input_paragraphs: rewriteInputStats.paragraphs,
-        output_chars: rewriteOutputStats.chars,
-        output_words: rewriteOutputStats.words,
-        output_paragraphs: rewriteOutputStats.paragraphs,
-      };
-      if (settings.keep_execution_history !== false) {
-        rewritePayload.input_text = typeof text === "string" ? text : "";
-        rewritePayload.output_text = result.content ?? "";
-      }
-      if (typeof window !== "undefined" && window.electronAPI?.logApiCall) {
-        window.electronAPI.logApiCall(rewritePayload).catch((err) => console.warn("[Electron] appDb log failed:", err));
-      }
-      if (typeof window !== "undefined" && !window.electronAPI?.getConfig && webAPI.logApiCall) {
-        webAPI.logApiCall(rewritePayload);
-      }
 
       return result;
     };
@@ -1217,52 +973,6 @@ export const AppProvider = ({ children }) => {
         total_cost: result.total_cost,
         raw: result,
       });
-
-      logApiCall("rewrite_alternative", result, {
-        source_lang: sourceLang || "",
-        rewrite_mode: mode || "",
-      });
-
-      const altInputStats = getTextStats(typeof originalText === "string" ? originalText : "");
-      const altOutputStats = getTextStats(result.content ?? "");
-      const altPayload: Record<string, unknown> = {
-        timestamp: new Date().toISOString(),
-        type: "rewrite_alternative",
-        model: result.model_used || modelToUse,
-        source_lang: sourceLang || null,
-        rewrite_mode: mode || null,
-        prompt_tokens:
-          result.usage?.prompt_tokens ??
-          (result.request_bytes != null ? Math.round(result.request_bytes / 4) : null),
-        completion_tokens:
-          result.usage?.completion_tokens ??
-          (result.response_bytes != null ? Math.round(result.response_bytes / 4) : null),
-        duration_ms: result.duration_ms ?? null,
-        cost: result.calculated_cost ?? result.usage?.cost ?? null,
-        total_cost: result.total_cost ?? null,
-        tps: (() => {
-          const totalTokens = (result.usage?.prompt_tokens || 0) + (result.usage?.completion_tokens || 0);
-          const durationSec = result.duration_ms ? result.duration_ms / 1000 : 0;
-          return durationSec > 0 ? totalTokens / durationSec : null;
-        })(),
-        username: currentUser?.username ?? null,
-        input_chars: altInputStats.chars,
-        input_words: altInputStats.words,
-        input_paragraphs: altInputStats.paragraphs,
-        output_chars: altOutputStats.chars,
-        output_words: altOutputStats.words,
-        output_paragraphs: altOutputStats.paragraphs,
-      };
-      if (settings.keep_execution_history !== false) {
-        altPayload.input_text = typeof originalText === "string" ? originalText : "";
-        altPayload.output_text = result.content ?? "";
-      }
-      if (typeof window !== "undefined" && window.electronAPI?.logApiCall) {
-        window.electronAPI.logApiCall(altPayload).catch((err) => console.warn("[Electron] appDb log failed:", err));
-      }
-      if (typeof window !== "undefined" && !window.electronAPI?.getConfig && webAPI.logApiCall) {
-        webAPI.logApiCall(altPayload);
-      }
 
       return result;
     };
@@ -1350,56 +1060,6 @@ export const AppProvider = ({ children }) => {
         raw: result,
       });
 
-      logApiCall("rewrite_word_alternatives", result, {
-        source_lang: sourceLang || "",
-      });
-
-      const inputStats = getTextStats(typeof originalText === "string" ? originalText : "");
-      const outputStats = getTextStats(
-        Array.isArray(result.alternatives)
-          ? result.alternatives.map(wordAlternativeDisplayText).join(" | ")
-          : "",
-      );
-      const payload: Record<string, unknown> = {
-        timestamp: new Date().toISOString(),
-        type: "rewrite_word_alternatives",
-        model: result.model_used || modelToUse,
-        prompt_tokens:
-          result.usage?.prompt_tokens ??
-          (result.request_bytes != null ? Math.round(result.request_bytes / 4) : null),
-        completion_tokens:
-          result.usage?.completion_tokens ??
-          (result.response_bytes != null ? Math.round(result.response_bytes / 4) : null),
-        duration_ms: result.duration_ms ?? null,
-        cost: result.calculated_cost ?? result.usage?.cost ?? null,
-        total_cost: result.total_cost ?? null,
-        tps: (() => {
-          const totalTokens =
-            (result.usage?.prompt_tokens || 0) + (result.usage?.completion_tokens || 0);
-          const durationSec = result.duration_ms ? result.duration_ms / 1000 : 0;
-          return durationSec > 0 ? totalTokens / durationSec : null;
-        })(),
-        username: currentUser?.username ?? null,
-        input_chars: inputStats.chars,
-        input_words: inputStats.words,
-        input_paragraphs: inputStats.paragraphs,
-        output_chars: outputStats.chars,
-        output_words: outputStats.words,
-        output_paragraphs: outputStats.paragraphs,
-      };
-      if (settings.keep_execution_history !== false) {
-        payload.input_text = typeof originalText === "string" ? originalText : "";
-        payload.output_text = Array.isArray(result.alternatives)
-          ? result.alternatives.map(wordAlternativeDisplayText).join("\n")
-          : "";
-      }
-      if (typeof window !== "undefined" && window.electronAPI?.logApiCall) {
-        window.electronAPI.logApiCall(payload).catch((err) => console.warn("[Electron] appDb log failed:", err));
-      }
-      if (typeof window !== "undefined" && !window.electronAPI?.getConfig && webAPI.logApiCall) {
-        webAPI.logApiCall(payload);
-      }
-
       return result;
     };
 
@@ -1459,7 +1119,8 @@ export const AppProvider = ({ children }) => {
 
   // Transform text with custom prompt (cost tracking: same as translate/rewrite - updates total_cost for Settings > Cost tracking)
 
-  const transform = async (text, promptConfig, model, signal = null, statedFromLang = null) => {
+  const transform = async (request: TransformRequest) => {
+    const { text, promptConfig, model, signal = null, statedFromLang = null } = request;
     setLoading(true);
     setError(null);
 
@@ -1479,53 +1140,6 @@ export const AppProvider = ({ children }) => {
         total_cost: result.total_cost,
         raw: result,
       });
-
-      logApiCall("transform", result, {
-        transform_prompt: promptConfig?.name ?? "",
-        source_lang: statedFromLang || "",
-      });
-
-      // Log to cost DB / server: include From language used in the system prompt when set
-      const transformInputStats = getTextStats(typeof text === "string" ? text : "");
-      const transformOutputStats = getTextStats(result.content ?? "");
-      const transformPayload: Record<string, unknown> = {
-        timestamp: new Date().toISOString(),
-        type: "transform",
-        model: result.model_used || modelToUse,
-        source_lang: statedFromLang || null,
-        target_lang: null,
-        rewrite_mode: null,
-        transform_prompt: promptConfig?.name ?? null,
-        prompt_tokens:
-          result.usage?.prompt_tokens ?? (result.request_bytes != null ? Math.round(result.request_bytes / 4) : null),
-        completion_tokens:
-          result.usage?.completion_tokens ?? (result.response_bytes != null ? Math.round(result.response_bytes / 4) : null),
-        duration_ms: result.duration_ms ?? null,
-        cost: result.calculated_cost ?? result.usage?.cost ?? null,
-        total_cost: result.total_cost ?? null,
-        tps: (() => {
-          const totalTokens = (result.usage?.prompt_tokens || 0) + (result.usage?.completion_tokens || 0);
-          const durationSec = result.duration_ms ? result.duration_ms / 1000 : 0;
-          return durationSec > 0 ? totalTokens / durationSec : null;
-        })(),
-        username: currentUser?.username ?? null,
-        input_chars: transformInputStats.chars,
-        input_words: transformInputStats.words,
-        input_paragraphs: transformInputStats.paragraphs,
-        output_chars: transformOutputStats.chars,
-        output_words: transformOutputStats.words,
-        output_paragraphs: transformOutputStats.paragraphs,
-      };
-      if (settings.keep_execution_history !== false) {
-        transformPayload.input_text = typeof text === "string" ? text : "";
-        transformPayload.output_text = result.content ?? "";
-      }
-      if (typeof window !== "undefined" && window.electronAPI?.logApiCall) {
-        window.electronAPI.logApiCall(transformPayload).catch((err) => console.warn("[Electron] appDb log failed:", err));
-      }
-      if (typeof window !== "undefined" && !window.electronAPI?.getConfig && webAPI.logApiCall) {
-        webAPI.logApiCall(transformPayload);
-      }
 
       return result;
     };

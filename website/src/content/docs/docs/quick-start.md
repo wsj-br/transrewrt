@@ -11,7 +11,7 @@ Pick the path that fits you. All are free and open source (Apache 2.0).
 docker pull ghcr.io/wsj-br/transrewrt:latest
 
 docker run -d \
-  -p 5000:5000 \
+  -p 127.0.0.1:5000:5000 \
   -v transrewrt-data:/app/data \
   -e PROVIDER_API_KEY=your-api-key \
   --name transrewrt \
@@ -20,7 +20,7 @@ docker run -d \
 
 Replace `PROVIDER_API_KEY` with the variable for your provider (for example `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `XIA_API_KEY`, ...) and set its value. See the full list in [Configuration](/docs/configuration/#environment-variables-web--docker).
 
-Then open [http://localhost:5000](http://localhost:5000) and **change the default admin password** before exposing the service.
+Then open [http://localhost:5000](http://localhost:5000) and **change the default admin password**. The published port is bound to loopback; put a TLS reverse proxy in front before exposing the service.
 
 :::tip
 In Docker, LLM credentials are set with environment variables (for example `PROVIDER_API_KEY`). They are **not** entered in the web UI. On desktop, you configure keys in **Settings → API Config**.
